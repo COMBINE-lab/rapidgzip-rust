@@ -19,6 +19,7 @@ criterion.workspace = true
 
 [features]
 busy-time-accounting = ["rapidgzip-core/busy-time-accounting"]
+sirocco = ["rapidgzip-core/sirocco"]
 
 [[bench]]
 name = "decode"

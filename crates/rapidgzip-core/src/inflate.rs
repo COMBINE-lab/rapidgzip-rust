@@ -19,6 +19,7 @@ pub(crate) struct RawInflater {
 }
 
 impl RawInflater {
+    #[cfg_attr(feature = "sirocco", allow(dead_code))]
     pub(crate) fn new() -> Result<Self, DecodeError> {
         Self::new_with_window_bits(15)
     }
