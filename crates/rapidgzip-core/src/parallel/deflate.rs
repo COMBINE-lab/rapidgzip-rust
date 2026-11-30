@@ -6,6 +6,7 @@
 //! decoded again once the real predecessor window becomes available.
 
 use super::marker::{MarkerBuffer, Symbol, WINDOW_SIZE, Window};
+#[cfg(test)]
 use std::array;
 use std::sync::OnceLock;
 
@@ -102,6 +103,7 @@ impl<'a> BitReader<'a> {
         Ok(Self { bytes, bit_offset })
     }
 
+    #[cfg(test)]
     const fn position(&self) -> usize {
         self.bit_offset
     }
@@ -167,6 +169,7 @@ impl<'a> BitReader<'a> {
         (((word >> shift) & mask) as u32, available as u8)
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn align_to_byte(&mut self) {
         self.bit_offset = self.bit_offset.saturating_add(7) & !7;
@@ -301,13 +304,13 @@ impl<'a> FastBitReader<'a> {
     }
 }
 
-struct FastTables {
+pub(crate) struct FastTables {
     litlen: [u32; LITLEN_TABLE_SIZE],
     dist: [u32; DIST_TABLE_SIZE],
 }
 
 impl FastTables {
-    const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             litlen: [ENTRY_INVALID; LITLEN_TABLE_SIZE],
             dist: [ENTRY_INVALID; DIST_TABLE_SIZE],
@@ -750,6 +753,7 @@ impl Huffman {
     }
 }
 
+#[cfg(test)]
 struct History {
     symbols: [u16; WINDOW_SIZE],
     length: usize,
@@ -757,6 +761,7 @@ struct History {
     marker_count: usize,
 }
 
+#[cfg(test)]
 impl History {
     fn unknown() -> Self {
         Self {
@@ -827,6 +832,7 @@ impl History {
             .ok_or(Error::InvalidDistance)
     }
 
+    #[allow(dead_code)]
     fn literal_window(&self) -> Window {
         debug_assert!(!self.contains_markers());
         let mut bytes = Vec::with_capacity(self.length);
@@ -891,6 +897,7 @@ pub(crate) fn dynamic_trees_with_lengths<B: DeflateBits>(
     })
 }
 
+#[cfg(test)]
 fn dynamic_trees<B: DeflateBits>(reader: &mut B) -> Result<(Huffman, Huffman), B::Error> {
     dynamic_trees_inner(reader, false).map(|(literal, distance, _)| (literal, distance))
 }
@@ -975,13 +982,6 @@ struct DecodedBuffer {
 }
 
 impl DecodedBuffer {
-    const fn new() -> Self {
-        Self {
-            marked: Vec::new(),
-            clean: Vec::new(),
-        }
-    }
-
     #[cfg(test)]
     fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -990,6 +990,7 @@ impl DecodedBuffer {
         }
     }
 
+    #[cfg(test)]
     #[inline(always)]
     fn len(&self) -> usize {
         self.marked.len() + self.clean.len()
@@ -1397,44 +1398,55 @@ fn marker_free_window(output: &[Symbol]) -> Option<Window> {
     Some(Window::new(bytes).expect("DEFLATE window has exactly 32 KiB"))
 }
 
-fn decode_to_estimated_boundary_unknown(
+pub(crate) fn decode_to_estimated_boundary_unknown_reusing(
     bytes: &[u8],
     start_bit: usize,
     estimated_stop_bit: usize,
     maximum_output: usize,
     maximum_distance: usize,
-) -> Result<Chunk, Error> {
+    mut marked: Vec<Symbol>,
+    dynamic_tables: &mut FastTables,
+) -> Result<Chunk, (Error, Vec<Symbol>)> {
+    marked.clear();
     if estimated_stop_bit <= start_bit {
-        return Err(Error::BoundaryMismatch);
+        return Err((Error::BoundaryMismatch, marked));
     }
-    let mut reader = FastBitReader::at(bytes, start_bit)?;
-    let mut marked = Vec::new();
-    let mut dynamic_tables = FastTables::new();
+    let mut reader = match FastBitReader::at(bytes, start_bit) {
+        Ok(reader) => reader,
+        Err(err) => return Err((err, marked)),
+    };
 
     loop {
-        let reached_stream_end = reader.read_bits(1)? != 0;
-        match reader.read_bits(2)? {
-            0 => decode_stored_block_unknown(&mut reader, &mut marked, maximum_output)?,
-            1 => {
+        let reached_stream_end = match reader.read_bits(1) {
+            Ok(bit) => bit != 0,
+            Err(err) => return Err((err, marked)),
+        };
+        let block_type = match reader.read_bits(2) {
+            Ok(btype) => btype,
+            Err(err) => return Err((err, marked)),
+        };
+        let block_result = match block_type {
+            0 => decode_stored_block_unknown(&mut reader, &mut marked, maximum_output),
+            1 => decode_compressed_block_unknown(
+                &mut reader,
+                fixed_fast_tables(),
+                &mut marked,
+                maximum_output,
+                maximum_distance,
+            ),
+            2 => load_dynamic_fast_tables(&mut reader, dynamic_tables).and_then(|()| {
                 decode_compressed_block_unknown(
                     &mut reader,
-                    fixed_fast_tables(),
+                    dynamic_tables,
                     &mut marked,
                     maximum_output,
                     maximum_distance,
-                )?;
-            }
-            2 => {
-                load_dynamic_fast_tables(&mut reader, &mut dynamic_tables)?;
-                decode_compressed_block_unknown(
-                    &mut reader,
-                    &dynamic_tables,
-                    &mut marked,
-                    maximum_output,
-                    maximum_distance,
-                )?;
-            }
-            _ => return Err(Error::InvalidBlockType),
+                )
+            }),
+            _ => Err(Error::InvalidBlockType),
+        };
+        if let Err(err) = block_result {
+            return Err((err, marked));
         }
 
         if reached_stream_end {
@@ -1468,6 +1480,28 @@ fn decode_to_estimated_boundary_unknown(
     }
 }
 
+#[allow(dead_code)]
+fn decode_to_estimated_boundary_unknown(
+    bytes: &[u8],
+    start_bit: usize,
+    estimated_stop_bit: usize,
+    maximum_output: usize,
+    maximum_distance: usize,
+) -> Result<Chunk, Error> {
+    let mut dynamic_tables = FastTables::new();
+    decode_to_estimated_boundary_unknown_reusing(
+        bytes,
+        start_bit,
+        estimated_stop_bit,
+        maximum_output,
+        maximum_distance,
+        Vec::new(),
+        &mut dynamic_tables,
+    )
+    .map_err(|(err, _)| err)
+}
+
+#[cfg(test)]
 #[inline(always)]
 fn emit_marked(
     symbol: Symbol,
@@ -1483,6 +1517,7 @@ fn emit_marked(
     Ok(())
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn copy_match_marked(
     length: usize,
@@ -1507,6 +1542,7 @@ fn copy_match_marked(
     Ok(())
 }
 
+#[cfg(test)]
 fn decode_compressed_block(
     reader: &mut BitReader<'_>,
     literal: &Huffman,
@@ -1567,12 +1603,14 @@ fn decode_compressed_block(
     }
 }
 
+#[cfg(test)]
 #[inline(always)]
 fn emit_clean_unchecked(byte: u8, history: &mut History, output: &mut DecodedBuffer) {
     output.clean.push(byte);
     history.push_clean(byte);
 }
 
+#[cfg(test)]
 fn decode_compressed_block_clean(
     reader: &mut BitReader<'_>,
     literal: &Huffman,
@@ -1620,6 +1658,7 @@ fn decode_compressed_block_clean(
     }
 }
 
+#[cfg(test)]
 fn decode_stored_block(
     reader: &mut BitReader<'_>,
     history: &mut History,
@@ -1646,12 +1685,11 @@ fn decode_stored_block(
     Ok(())
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy)]
 pub(crate) enum InitialHistory<'a> {
     Unknown,
-    #[cfg(test)]
     Empty,
-    #[allow(dead_code)]
     Known(&'a Window),
 }
 
@@ -1673,11 +1711,22 @@ impl ChunkOutput {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn resolve_parts(
         self,
         window: &Window,
     ) -> Result<ResolvedParts, super::marker::MarkerError> {
         Ok((self.marked.resolve(window)?, self.clean, self.backend_tail))
+    }
+
+    pub(crate) fn resolve_parts_reusing(
+        self,
+        window: &Window,
+        lut: &mut Option<Box<[u8; u16::MAX as usize + 1]>>,
+    ) -> Result<(ResolvedParts, Vec<Symbol>), super::marker::MarkerError> {
+        let resolved = self.marked.resolve_ref_with_lut(window, lut)?;
+        let symbols = self.marked.into_symbols();
+        Ok(((resolved, self.clean, self.backend_tail), symbols))
     }
 
     /// Executes the only compute work performed by [`Self::resolve_parts`]
@@ -1943,103 +1992,6 @@ fn valid_precode_shape(bytes: &[u8], block_offset: usize) -> bool {
     // RFC 1951 code-length alphabets must be complete. Accept the degenerate
     // one-symbol form defensively; the complete parser remains authoritative.
     remaining == 0 || used == 1
-}
-
-/// Decodes complete blocks until reaching the first boundary at or beyond an
-/// estimated compressed offset.
-///
-/// This is the rapidgzip partitioning primitive: adjacent workers search from
-/// the same estimated grid point, so the predecessor's end boundary is the
-/// successor's independently discovered start boundary.
-pub(crate) fn decode_to_estimated_boundary(
-    bytes: &[u8],
-    start_bit: usize,
-    estimated_stop_bit: usize,
-    initial_history: InitialHistory<'_>,
-    maximum_output: usize,
-    maximum_distance: usize,
-) -> Result<Chunk, Error> {
-    if matches!(initial_history, InitialHistory::Unknown) {
-        return decode_to_estimated_boundary_unknown(
-            bytes,
-            start_bit,
-            estimated_stop_bit,
-            maximum_output,
-            maximum_distance,
-        );
-    }
-    if estimated_stop_bit <= start_bit {
-        return Err(Error::BoundaryMismatch);
-    }
-    let mut reader = BitReader::at(bytes, start_bit)?;
-    let mut history = match initial_history {
-        InitialHistory::Unknown => History::unknown(),
-        #[cfg(test)]
-        InitialHistory::Empty => History::empty(),
-        InitialHistory::Known(window) => History::from_window(window),
-    };
-    let mut output = DecodedBuffer::new();
-
-    loop {
-        let reached_stream_end = reader.read_bits(1)? != 0;
-        match reader.read_bits(2)? {
-            0 => decode_stored_block(&mut reader, &mut history, &mut output, maximum_output)?,
-            1 => {
-                let (literal, distance) = fixed_trees();
-                decode_compressed_block(
-                    &mut reader,
-                    literal,
-                    distance,
-                    &mut history,
-                    &mut output,
-                    maximum_output,
-                    maximum_distance,
-                )?;
-            }
-            2 => {
-                let (literal, distance) = dynamic_trees(&mut reader)?;
-                decode_compressed_block(
-                    &mut reader,
-                    &literal,
-                    &distance,
-                    &mut history,
-                    &mut output,
-                    maximum_output,
-                    maximum_distance,
-                )?;
-            }
-            _ => return Err(Error::InvalidBlockType),
-        }
-
-        if reached_stream_end {
-            reader.align_to_byte();
-            return Ok(Chunk {
-                start_bit,
-                end_bit: reader.position(),
-                output: output.finish(),
-                reached_stream_end: true,
-                backend_continuation: None,
-            });
-        }
-        if reader.position() >= estimated_stop_bit {
-            return Ok(Chunk {
-                start_bit,
-                end_bit: reader.position(),
-                output: output.finish(),
-                reached_stream_end: false,
-                backend_continuation: None,
-            });
-        }
-        if !history.contains_markers() {
-            return Ok(Chunk {
-                start_bit,
-                end_bit: reader.position(),
-                output: output.finish(),
-                reached_stream_end: false,
-                backend_continuation: Some(history.literal_window()),
-            });
-        }
-    }
 }
 
 #[cfg(test)]
