@@ -17,11 +17,13 @@ const LITLEN_ROOT_BITS: usize = 10;
 const LITLEN_ROOT_SIZE: usize = 1 << LITLEN_ROOT_BITS;
 const LITLEN_ROOT_MASK: u64 = (LITLEN_ROOT_SIZE - 1) as u64;
 const LITLEN_TABLE_SIZE: usize = 1536;
+const _: () = assert!(LITLEN_TABLE_SIZE >= LITLEN_ROOT_SIZE + 512);
 
 const DIST_ROOT_BITS: usize = 9;
 const DIST_ROOT_SIZE: usize = 1 << DIST_ROOT_BITS;
 const DIST_ROOT_MASK: u64 = (DIST_ROOT_SIZE - 1) as u64;
 const DIST_TABLE_SIZE: usize = 640;
+const _: () = assert!(DIST_TABLE_SIZE >= DIST_ROOT_SIZE + 128);
 
 const PRECODE_BITS: usize = 7;
 const PRECODE_TABLE_SIZE: usize = 1 << PRECODE_BITS;
@@ -1859,6 +1861,25 @@ fn decode_chunk(
     })
 }
 
+/// Saturated Kraft-weight sum (`sum_{i=0..4} 2^(7 - L_i)`) for four 3-bit
+/// precode lengths packed into 12 bits. Any single group exceeding 128 saturates
+/// above 128 and therefore cannot produce a valid complete (`128`) or
+/// single-symbol (`64`) precode total.
+const PRECODE_KRAFT4: [u8; 4096] = {
+    const WEIGHT: [u16; 8] = [0, 64, 32, 16, 8, 4, 2, 1];
+    let mut table = [0_u8; 4096];
+    let mut index = 0;
+    while index < 4096 {
+        let sum = WEIGHT[index & 7]
+            + WEIGHT[(index >> 3) & 7]
+            + WEIGHT[(index >> 6) & 7]
+            + WEIGHT[(index >> 9) & 7];
+        table[index] = if sum > 255 { 255 } else { sum as u8 };
+        index += 1;
+    }
+    table
+};
+
 /// Finds the next structurally validated non-final dynamic-Huffman boundary.
 ///
 /// Stored blocks are handled by the dedicated stored-stream path. Treating a
@@ -1869,10 +1890,68 @@ pub(crate) fn find_next_structural_candidate(
     start_bit: usize,
     end_bit: usize,
 ) -> Option<usize> {
+    const STEP_BYTES: usize = 6;
+    const STEP_BITS: usize = STEP_BYTES * 8;
+    const STEP_MASK: u64 = (1_u64 << STEP_BITS) - 1;
+
     let end = end_bit.min(bytes.len().saturating_mul(8));
-    let first_byte = start_bit / 8;
+    let mut byte_offset = start_bit / 8;
     let last_byte = end.div_ceil(8).min(bytes.len());
-    for byte_offset in first_byte..last_byte {
+
+    // Fast SWAR path: scan 48 candidate bit positions (6 bytes) per iteration
+    // from two unaligned `u64` loads (16 bytes cover the 48-bit window plus
+    // the 74-bit dynamic-header + precode prefix of the highest bit).
+    while bytes.len().saturating_sub(byte_offset) >= 16
+        && byte_offset
+            .saturating_add(STEP_BYTES)
+            .saturating_mul(8)
+            .saturating_add(13)
+            <= end
+    {
+        // SAFETY: the loop condition proves 16 initialized bytes remain at
+        // `byte_offset`. `read_unaligned` removes alignment requirements and
+        // `to_le` normalizes to RFC 1951 bit order.
+        let (w0, w1) = unsafe {
+            let ptr = bytes.as_ptr().add(byte_offset);
+            (
+                std::ptr::read_unaligned(ptr.cast::<u64>()).to_le(),
+                std::ptr::read_unaligned(ptr.add(8).cast::<u64>()).to_le(),
+            )
+        };
+        // Bit `b` in `0..48` has:
+        // - bits `b..b+3 == 0b100` (BFINAL=0, BTYPE=10),
+        // - bits `b+3..b+8 <= 29` (top four bits not all 1),
+        // - bits `b+8..b+13 <= 29` (top four bits not all 1).
+        let lit_ok = !((w0 >> 4) & (w0 >> 5) & (w0 >> 6) & (w0 >> 7));
+        let dist_ok = !((w0 >> 9) & (w0 >> 10) & (w0 >> 11) & (w0 >> 12));
+        let mut hits = (!w0) & (!(w0 >> 1)) & (w0 >> 2) & lit_ok & dist_ok & STEP_MASK;
+        let base_bit = byte_offset * 8;
+        if base_bit < start_bit {
+            hits &= !((1_u64 << (start_bit - base_bit)) - 1);
+        }
+        while hits != 0 {
+            let bit_in_step = hits.trailing_zeros() as usize;
+            hits &= hits - 1;
+            let shift = bit_in_step + 13;
+            let precode_bits = (w0 >> shift) | (w1 << (64 - shift));
+            let precode_count = 4 + (precode_bits & 0xF) as usize;
+            let code_lengths = precode_bits >> 4;
+            let masked = code_lengths & ((1_u64 << (precode_count * 3)) - 1);
+            let sum = usize::from(PRECODE_KRAFT4[(masked & 0xFFF) as usize])
+                + usize::from(PRECODE_KRAFT4[((masked >> 12) & 0xFFF) as usize])
+                + usize::from(PRECODE_KRAFT4[((masked >> 24) & 0xFFF) as usize])
+                + usize::from(PRECODE_KRAFT4[((masked >> 36) & 0xFFF) as usize])
+                + usize::from(PRECODE_KRAFT4[(masked >> 48) as usize]);
+            if (sum == 128 || sum == 64)
+                && validate_dynamic_header_fast(bytes, base_bit + bit_in_step)
+            {
+                return Some(base_bit + bit_in_step);
+            }
+        }
+        byte_offset += STEP_BYTES;
+    }
+
+    for byte_offset in byte_offset..last_byte {
         let low = u16::from(bytes[byte_offset]);
         let high = bytes
             .get(byte_offset + 1)
@@ -2035,6 +2114,22 @@ mod tests {
             chunk.output.resolve(&Window::empty()).unwrap(),
             b"ACGT".repeat(10_000)
         );
+    }
+
+    #[test]
+    fn fast_structural_candidate_search_matches_reference_across_offsets() {
+        let mut encoded = vec![0xA5_u8; 32];
+        encoded.extend_from_slice(&hex(
+            "ecc3410900000804b06c870f0b5cff2c82393658661b5555555555555555555555555555555555555555555555555555555555555555555555555555f51f000000ffffedc3310d00000803306d640706f0af856336daa4b7195555555555555555555555555555555555555555555555555555555555555b51f",
+        ));
+        let end_bit = encoded.len() * 8;
+        let all = find_dynamic_candidates(&encoded, 0, end_bit);
+        assert!(all.contains(&(32 * 8)));
+        for start in 0..=(32 * 8 + 16) {
+            let expected = all.iter().copied().find(|&pos| pos >= start);
+            let actual = super::find_next_structural_candidate(&encoded, start, end_bit);
+            assert_eq!(actual, expected, "start={start}");
+        }
     }
 
     #[test]

@@ -139,6 +139,12 @@ valid bits, covering any complete literal/length + distance + extra-bits
 sequence (at most 48 bits). The short end-of-input path is entirely safe Rust
 and retains the authoritative EOF checks.
 
+`find_next_structural_candidate` performs two unaligned `u64` loads (covering
+bytes `byte_offset..byte_offset + 16`) only after proving
+`bytes.len().saturating_sub(byte_offset) >= 16`. Both loads are normalized with
+`to_le`, and the trailing bytes within 16 bytes of the slice end fall back to
+safe scalar reads.
+
 ## Speculative output word-wide LZ77 copies
 
 In `decode_compressed_block_unknown`, the fast loop writes literal `Symbol`s
