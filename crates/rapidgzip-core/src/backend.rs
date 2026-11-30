@@ -3025,7 +3025,7 @@ impl SymbolBufferPool {
 
     fn put(&self, mut buffer: Vec<Symbol>) {
         let cap = buffer.capacity();
-        if cap < Self::MIN_CAPACITY || cap > Self::MAX_CAPACITY {
+        if !(Self::MIN_CAPACITY..=Self::MAX_CAPACITY).contains(&cap) {
             return;
         }
         buffer.clear();
