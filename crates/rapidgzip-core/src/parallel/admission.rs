@@ -18,9 +18,11 @@ const MINIMUM_SAMPLE_BYTES: usize = 256 * 1024;
 /// enough to amortize it.
 const MINIMUM_TASK_WAVES: usize = 2;
 
-/// Inputs below this many configured grid cells cannot amortize classification
-/// plus a new worker pool even when a single service-rate sample looks good.
-const MINIMUM_GRID_TASKS: usize = 16;
+/// Inputs below this compressed size cannot amortize classification plus a new
+/// worker pool even when a single service-rate sample looks good. Gating on
+/// compressed bytes rather than a fixed task count avoids disabling parallelism
+/// on ~40 MiB inputs when larger compressed grid spacing is requested.
+const MINIMUM_PROBE_COMPRESSED_BYTES: u64 = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct WorkSample {
@@ -64,9 +66,13 @@ pub(crate) fn effective_parallelism(
 }
 
 /// Whether the input exposes enough useful work for an empirical probe.
-pub(crate) fn should_probe(effective_workers: usize, task_count: usize) -> bool {
+pub(crate) fn should_probe(
+    effective_workers: usize,
+    task_count: usize,
+    compressed_bytes: u64,
+) -> bool {
     effective_workers >= 2
-        && task_count >= MINIMUM_GRID_TASKS
+        && compressed_bytes >= MINIMUM_PROBE_COMPRESSED_BYTES
         && task_count >= effective_workers.saturating_mul(MINIMUM_TASK_WAVES)
 }
 
@@ -107,13 +113,18 @@ mod tests {
     }
 
     #[test]
-    fn probe_requires_two_complete_task_waves() {
-        assert!(!should_probe(1, 64));
-        assert!(!should_probe(2, 3));
-        assert!(!should_probe(2, 15));
-        assert!(should_probe(2, 16));
-        assert!(!should_probe(4, 7));
-        assert!(should_probe(4, 16));
+    fn probe_requires_two_complete_task_waves_and_minimum_compressed_size() {
+        let mib = MIB as u64;
+        assert!(!should_probe(1, 64, 64 * mib));
+        assert!(!should_probe(2, 3, 40 * mib));
+        assert!(!should_probe(2, 15, 15 * mib));
+        assert!(should_probe(2, 16, 16 * mib));
+        assert!(!should_probe(4, 7, 40 * mib));
+        assert!(should_probe(4, 16, 16 * mib));
+        // A ~40 MiB input with explicit 4 MiB chunks exposes 10 tasks (>= 2
+        // waves for 4 workers) and must stay eligible for admission probing.
+        assert!(should_probe(4, 10, 40 * mib));
+        assert!(should_probe(5, 10, 40 * mib));
     }
 
     #[test]
