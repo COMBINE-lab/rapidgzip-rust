@@ -1202,10 +1202,22 @@ fn decode_compressed_block_unknown(
             bitsleft -= bits;
 
             if (entry as i32) < 0 {
-                // SAFETY: `out_pos <= out_fast_end` proves `out_pos < output.capacity()`.
-                // `Symbol` is `#[repr(transparent)]` over `u16`.
+                // SAFETY: `out_pos <= out_fast_end` proves at least `258 + 16`
+                // slots remain in `output`. `Symbol` is `#[repr(transparent)]`
+                // over `u16`.
                 unsafe { *out_ptr.add(out_pos) = ((entry >> 8) & 0xFF) as u16 };
                 out_pos += 1;
+                // `bitsleft >= 56 - 15 = 41`, enough for a second root literal
+                // (`<= 10` bits) without refilling.
+                let entry2 = tables.litlen[(bitbuf & LITLEN_ROOT_MASK) as usize];
+                if (entry2 as i32) < 0 {
+                    let bits2 = entry2 & 0xF;
+                    bitbuf >>= bits2;
+                    bitsleft -= bits2;
+                    // SAFETY: `out_pos` increased by 1, well within `FAST_OUTPUT_SLACK`.
+                    unsafe { *out_ptr.add(out_pos) = ((entry2 >> 8) & 0xFF) as u16 };
+                    out_pos += 1;
+                }
                 continue;
             }
             if (entry & (ENTRY_EOB | ENTRY_INVALID)) != 0 {
@@ -1290,28 +1302,12 @@ fn decode_compressed_block_unknown(
     reader.in_pos = in_pos;
 
     loop {
-        reader.refill();
-        let mut entry = tables.litlen[(reader.bitbuf & LITLEN_ROOT_MASK) as usize];
-        if (entry & ENTRY_SUBTABLE) != 0 {
-            if reader.bitsleft < LITLEN_ROOT_BITS as u32 {
-                return Err(Error::UnexpectedEof);
-            }
-            reader.bitbuf >>= LITLEN_ROOT_BITS;
-            reader.bitsleft -= LITLEN_ROOT_BITS as u32;
-            let sub_offset = ((entry >> 8) & ENTRY_PAYLOAD_MASK) as usize;
-            let sub_mask = (1_u64 << ((entry >> 4) & 0xF)) - 1;
-            entry = tables.litlen[sub_offset + (reader.bitbuf & sub_mask) as usize];
-        }
-        if (entry & ENTRY_INVALID) != 0 {
-            return Err(Error::InvalidSymbol);
-        }
-        let bits = entry & 0xF;
-        if bits > reader.bitsleft {
-            return Err(Error::UnexpectedEof);
-        }
-        reader.bitbuf >>= bits;
-        reader.bitsleft -= bits;
-
+        let entry = decode_entry_slow::<LITLEN_ROOT_BITS>(
+            reader,
+            &tables.litlen,
+            LITLEN_ROOT_MASK,
+            Error::InvalidSymbol,
+        )?;
         if (entry as i32) < 0 {
             if output.len() >= output_limit {
                 return Err(Error::OutputLimit);
@@ -1322,47 +1318,51 @@ fn decode_compressed_block_unknown(
         if (entry & ENTRY_EOB) != 0 {
             return Ok(());
         }
+        let extra = ((entry >> 4) & 0xF) as u8;
+        let length = ((entry >> 8) as usize) + reader.read_bits(extra)? as usize;
 
-        let extra = (entry >> 4) & 0xF;
-        if extra > reader.bitsleft {
-            return Err(Error::UnexpectedEof);
-        }
-        let length = ((entry >> 8) as usize) + ((reader.bitbuf & ((1_u64 << extra) - 1)) as usize);
-        reader.bitbuf >>= extra;
-        reader.bitsleft -= extra;
-
-        reader.refill();
-        let mut dist_entry = tables.dist[(reader.bitbuf & DIST_ROOT_MASK) as usize];
-        if (dist_entry & ENTRY_SUBTABLE) != 0 {
-            if reader.bitsleft < DIST_ROOT_BITS as u32 {
-                return Err(Error::UnexpectedEof);
-            }
-            reader.bitbuf >>= DIST_ROOT_BITS;
-            reader.bitsleft -= DIST_ROOT_BITS as u32;
-            let sub_offset = ((dist_entry >> 8) & ENTRY_PAYLOAD_MASK) as usize;
-            let sub_mask = (1_u64 << ((dist_entry >> 4) & 0xF)) - 1;
-            dist_entry = tables.dist[sub_offset + (reader.bitbuf & sub_mask) as usize];
-        }
-        if (dist_entry & ENTRY_INVALID) != 0 {
-            return Err(Error::InvalidDistance);
-        }
-        let dist_bits = dist_entry & 0xF;
-        if dist_bits > reader.bitsleft {
-            return Err(Error::UnexpectedEof);
-        }
-        reader.bitbuf >>= dist_bits;
-        reader.bitsleft -= dist_bits;
-        let dist_extra = (dist_entry >> 4) & 0xF;
-        if dist_extra > reader.bitsleft {
-            return Err(Error::UnexpectedEof);
-        }
-        let copy_distance =
-            ((dist_entry >> 8) as usize) + ((reader.bitbuf & ((1_u64 << dist_extra) - 1)) as usize);
-        reader.bitbuf >>= dist_extra;
-        reader.bitsleft -= dist_extra;
+        let dist_entry = decode_entry_slow::<DIST_ROOT_BITS>(
+            reader,
+            &tables.dist,
+            DIST_ROOT_MASK,
+            Error::InvalidDistance,
+        )?;
+        let dist_extra = ((dist_entry >> 4) & 0xF) as u8;
+        let copy_distance = ((dist_entry >> 8) as usize) + reader.read_bits(dist_extra)? as usize;
 
         copy_match_unknown(output, copy_distance, length, output_limit, max_dist)?;
     }
+}
+
+#[cold]
+fn decode_entry_slow<const ROOT_BITS: usize>(
+    reader: &mut FastBitReader<'_>,
+    table: &[u32],
+    root_mask: u64,
+    invalid_error: Error,
+) -> Result<u32, Error> {
+    reader.refill();
+    let mut entry = table[(reader.bitbuf & root_mask) as usize];
+    if (entry & ENTRY_SUBTABLE) != 0 {
+        if reader.bitsleft < ROOT_BITS as u32 {
+            return Err(Error::UnexpectedEof);
+        }
+        reader.bitbuf >>= ROOT_BITS;
+        reader.bitsleft -= ROOT_BITS as u32;
+        let sub_offset = ((entry >> 8) & ENTRY_PAYLOAD_MASK) as usize;
+        let sub_mask = (1_u64 << ((entry >> 4) & 0xF)) - 1;
+        entry = table[sub_offset + (reader.bitbuf & sub_mask) as usize];
+    }
+    if (entry & ENTRY_INVALID) != 0 {
+        return Err(invalid_error);
+    }
+    let bits = entry & 0xF;
+    if bits > reader.bitsleft {
+        return Err(Error::UnexpectedEof);
+    }
+    reader.bitbuf >>= bits;
+    reader.bitsleft -= bits;
+    Ok(entry)
 }
 
 fn decode_stored_block_unknown(
@@ -1388,13 +1388,16 @@ fn decode_stored_block_unknown(
 
 fn marker_free_window(output: &[Symbol]) -> Option<Window> {
     let window = output.get(output.len().checked_sub(WINDOW_SIZE)?..)?;
-    if window.iter().any(|symbol| symbol.as_literal().is_none()) {
-        return None;
+    for chunk in window.chunks(64) {
+        let mut combined = 0_u16;
+        for &symbol in chunk {
+            combined |= symbol.encoded();
+        }
+        if combined > u8::MAX as u16 {
+            return None;
+        }
     }
-    let bytes = window
-        .iter()
-        .map(|symbol| symbol.as_literal().expect("window was checked as literal"))
-        .collect();
+    let bytes = window.iter().map(|symbol| symbol.encoded() as u8).collect();
     Some(Window::new(bytes).expect("DEFLATE window has exactly 32 KiB"))
 }
 
