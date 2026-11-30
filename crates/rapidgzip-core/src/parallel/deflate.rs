@@ -1063,6 +1063,86 @@ fn copy_match_unknown(
     Ok(())
 }
 
+const FAST_OUTPUT_SLACK: usize = 258 + 16;
+
+/// Copies an in-chunk LZ77 match using word-wide unaligned loads and stores.
+///
+/// # Safety
+/// - `1 <= distance <= out_pos`.
+/// - `1 <= length <= 258`.
+/// - `out_ptr` points to a live allocation of at least `out_pos + length + 8`
+///   `u16` elements, with `0..out_pos` already initialized.
+#[inline(always)]
+unsafe fn copy_match_fast(out_ptr: *mut u16, out_pos: usize, distance: usize, length: usize) {
+    // SAFETY: caller guarantees `1 <= distance <= out_pos`, `1 <= length <= 258`,
+    // and at least `out_pos + length + 8` elements of capacity. For each wide
+    // copy width `W` (`distance >= W`), every source read at step `k` ends at
+    // `out_pos - distance + W * (k + 1) <= out_pos + W * k`, which is already
+    // initialized; overrun stores stay strictly within `out_pos + length + 7`.
+    unsafe {
+        let mut src = out_ptr.add(out_pos - distance);
+        let mut dst = out_ptr.add(out_pos);
+        if distance >= 8 {
+            dst.cast::<u128>()
+                .write_unaligned(src.cast::<u128>().read_unaligned());
+            if length > 8 {
+                let mut rem = length - 8;
+                src = src.add(8);
+                dst = dst.add(8);
+                loop {
+                    dst.cast::<u128>()
+                        .write_unaligned(src.cast::<u128>().read_unaligned());
+                    if rem <= 8 {
+                        break;
+                    }
+                    src = src.add(8);
+                    dst = dst.add(8);
+                    rem -= 8;
+                }
+            }
+        } else if distance >= 4 {
+            let mut rem = length;
+            loop {
+                dst.cast::<u64>()
+                    .write_unaligned(src.cast::<u64>().read_unaligned());
+                if rem <= 4 {
+                    break;
+                }
+                src = src.add(4);
+                dst = dst.add(4);
+                rem -= 4;
+            }
+        } else if distance == 1 {
+            let word = u64::from(*src) * 0x0001_0001_0001_0001;
+            let mut rem = length;
+            loop {
+                dst.cast::<u64>().write_unaligned(word);
+                if rem <= 4 {
+                    break;
+                }
+                dst = dst.add(4);
+                rem -= 4;
+            }
+        } else if distance == 2 {
+            let pair = src.cast::<u32>().read_unaligned();
+            let word = u64::from(pair) | (u64::from(pair) << 32);
+            let mut rem = length;
+            loop {
+                dst.cast::<u64>().write_unaligned(word);
+                if rem <= 4 {
+                    break;
+                }
+                dst = dst.add(4);
+                rem -= 4;
+            }
+        } else {
+            for index in 0..length {
+                *dst.add(index) = *src.add(index);
+            }
+        }
+    }
+}
+
 fn decode_compressed_block_unknown(
     reader: &mut FastBitReader<'_>,
     tables: &FastTables,
@@ -1075,83 +1155,133 @@ fn decode_compressed_block_unknown(
     let mut in_pos = reader.in_pos;
     let bytes = reader.bytes;
     let max_dist = maximum_distance.min(WINDOW_SIZE);
+    let mut out_pos = output.len();
 
-    while bytes.len().saturating_sub(in_pos) >= 8 {
-        // SAFETY: the loop condition proves eight initialized bytes remain at
-        // `in_pos`. `bitsleft` is maintained in `0..=63`.
-        let word =
-            unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(in_pos).cast::<u64>()) }.to_le();
-        bitbuf |= word << bitsleft;
-        in_pos += ((63 - bitsleft) >> 3) as usize;
-        bitsleft |= 56;
-
-        let mut entry = tables.litlen[(bitbuf & LITLEN_ROOT_MASK) as usize];
-        if (entry & ENTRY_SUBTABLE) != 0 {
-            bitbuf >>= LITLEN_ROOT_BITS;
-            bitsleft -= LITLEN_ROOT_BITS as u32;
-            let sub_offset = ((entry >> 8) & ENTRY_PAYLOAD_MASK) as usize;
-            let sub_mask = (1_u64 << ((entry >> 4) & 0xF)) - 1;
-            entry = tables.litlen[sub_offset + (bitbuf & sub_mask) as usize];
+    'fast: loop {
+        if bytes.len().saturating_sub(in_pos) < 8
+            || out_pos.saturating_add(FAST_OUTPUT_SLACK) > output_limit
+        {
+            break;
         }
-        let bits = entry & 0xF;
-        bitbuf >>= bits;
-        bitsleft -= bits;
+        let cap = output.capacity();
+        if out_pos.saturating_add(FAST_OUTPUT_SLACK) > cap {
+            let grow = cap.max(64 * 1024).min(
+                output_limit
+                    .saturating_add(FAST_OUTPUT_SLACK)
+                    .saturating_sub(out_pos),
+            );
+            output.reserve(grow.max(FAST_OUTPUT_SLACK));
+        }
+        let out_ptr = output.as_mut_ptr().cast::<u16>();
+        let out_fast_end = output
+            .capacity()
+            .min(output_limit)
+            .saturating_sub(FAST_OUTPUT_SLACK);
 
-        if (entry as i32) < 0 {
-            if output.len() >= output_limit {
+        while out_pos <= out_fast_end && bytes.len().saturating_sub(in_pos) >= 8 {
+            // SAFETY: the loop condition proves eight initialized bytes remain
+            // at `in_pos`. `bitsleft` is maintained in `0..=63`.
+            let word =
+                unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(in_pos).cast::<u64>()) }
+                    .to_le();
+            bitbuf |= word << bitsleft;
+            in_pos += ((63 - bitsleft) >> 3) as usize;
+            bitsleft |= 56;
+
+            let mut entry = tables.litlen[(bitbuf & LITLEN_ROOT_MASK) as usize];
+            if (entry & ENTRY_SUBTABLE) != 0 {
+                bitbuf >>= LITLEN_ROOT_BITS;
+                bitsleft -= LITLEN_ROOT_BITS as u32;
+                let sub_offset = ((entry >> 8) & ENTRY_PAYLOAD_MASK) as usize;
+                let sub_mask = (1_u64 << ((entry >> 4) & 0xF)) - 1;
+                entry = tables.litlen[sub_offset + (bitbuf & sub_mask) as usize];
+            }
+            let bits = entry & 0xF;
+            bitbuf >>= bits;
+            bitsleft -= bits;
+
+            if (entry as i32) < 0 {
+                // SAFETY: `out_pos <= out_fast_end` proves `out_pos < output.capacity()`.
+                // `Symbol` is `#[repr(transparent)]` over `u16`.
+                unsafe { *out_ptr.add(out_pos) = ((entry >> 8) & 0xFF) as u16 };
+                out_pos += 1;
+                continue;
+            }
+            if (entry & (ENTRY_EOB | ENTRY_INVALID)) != 0 {
+                // SAFETY: every slot in `0..out_pos` has been initialized.
+                unsafe { output.set_len(out_pos) };
                 reader.bitbuf = bitbuf;
                 reader.bitsleft = bitsleft;
                 reader.in_pos = in_pos;
-                return Err(Error::OutputLimit);
+                if (entry & ENTRY_EOB) != 0 {
+                    return Ok(());
+                }
+                return Err(Error::InvalidSymbol);
             }
-            output.push(Symbol::literal(((entry >> 8) & 0xFF) as u8));
-            continue;
-        }
-        if (entry & (ENTRY_EOB | ENTRY_INVALID)) != 0 {
-            reader.bitbuf = bitbuf;
-            reader.bitsleft = bitsleft;
-            reader.in_pos = in_pos;
-            if (entry & ENTRY_EOB) != 0 {
-                return Ok(());
+
+            let extra = (entry >> 4) & 0xF;
+            let length = ((entry >> 8) as usize) + ((bitbuf & ((1_u64 << extra) - 1)) as usize);
+            bitbuf >>= extra;
+            bitsleft -= extra;
+
+            let mut dist_entry = tables.dist[(bitbuf & DIST_ROOT_MASK) as usize];
+            if (dist_entry & ENTRY_SUBTABLE) != 0 {
+                bitbuf >>= DIST_ROOT_BITS;
+                bitsleft -= DIST_ROOT_BITS as u32;
+                let sub_offset = ((dist_entry >> 8) & ENTRY_PAYLOAD_MASK) as usize;
+                let sub_mask = (1_u64 << ((dist_entry >> 4) & 0xF)) - 1;
+                dist_entry = tables.dist[sub_offset + (bitbuf & sub_mask) as usize];
             }
-            return Err(Error::InvalidSymbol);
+            if (dist_entry & ENTRY_INVALID) != 0 {
+                // SAFETY: every slot in `0..out_pos` has been initialized.
+                unsafe { output.set_len(out_pos) };
+                reader.bitbuf = bitbuf;
+                reader.bitsleft = bitsleft;
+                reader.in_pos = in_pos;
+                return Err(Error::InvalidDistance);
+            }
+            let dist_bits = dist_entry & 0xF;
+            bitbuf >>= dist_bits;
+            bitsleft -= dist_bits;
+            let dist_extra = (dist_entry >> 4) & 0xF;
+            let copy_distance =
+                ((dist_entry >> 8) as usize) + ((bitbuf & ((1_u64 << dist_extra) - 1)) as usize);
+            bitbuf >>= dist_extra;
+            bitsleft -= dist_extra;
+
+            if copy_distance > max_dist {
+                // SAFETY: every slot in `0..out_pos` has been initialized.
+                unsafe { output.set_len(out_pos) };
+                reader.bitbuf = bitbuf;
+                reader.bitsleft = bitsleft;
+                reader.in_pos = in_pos;
+                return Err(Error::InvalidDistance);
+            }
+            if copy_distance <= out_pos {
+                // SAFETY: `1 <= copy_distance <= out_pos`, `3 <= length <= 258`,
+                // and `out_pos <= out_fast_end` proves at least `258 + 16`
+                // elements of spare capacity remain in `output`.
+                unsafe { copy_match_fast(out_ptr, out_pos, copy_distance, length) };
+                out_pos += length;
+            } else {
+                // Predecessor-window reference (only occurs in the first 32 KiB).
+                // SAFETY: every slot in `0..out_pos` has been initialized.
+                unsafe { output.set_len(out_pos) };
+                if let Err(err) =
+                    copy_match_unknown(output, copy_distance, length, output_limit, max_dist)
+                {
+                    reader.bitbuf = bitbuf;
+                    reader.bitsleft = bitsleft;
+                    reader.in_pos = in_pos;
+                    return Err(err);
+                }
+                out_pos = output.len();
+                continue 'fast;
+            }
         }
 
-        let extra = (entry >> 4) & 0xF;
-        let length = ((entry >> 8) as usize) + ((bitbuf & ((1_u64 << extra) - 1)) as usize);
-        bitbuf >>= extra;
-        bitsleft -= extra;
-
-        let mut dist_entry = tables.dist[(bitbuf & DIST_ROOT_MASK) as usize];
-        if (dist_entry & ENTRY_SUBTABLE) != 0 {
-            bitbuf >>= DIST_ROOT_BITS;
-            bitsleft -= DIST_ROOT_BITS as u32;
-            let sub_offset = ((dist_entry >> 8) & ENTRY_PAYLOAD_MASK) as usize;
-            let sub_mask = (1_u64 << ((dist_entry >> 4) & 0xF)) - 1;
-            dist_entry = tables.dist[sub_offset + (bitbuf & sub_mask) as usize];
-        }
-        if (dist_entry & ENTRY_INVALID) != 0 {
-            reader.bitbuf = bitbuf;
-            reader.bitsleft = bitsleft;
-            reader.in_pos = in_pos;
-            return Err(Error::InvalidDistance);
-        }
-        let dist_bits = dist_entry & 0xF;
-        bitbuf >>= dist_bits;
-        bitsleft -= dist_bits;
-        let dist_extra = (dist_entry >> 4) & 0xF;
-        let copy_distance =
-            ((dist_entry >> 8) as usize) + ((bitbuf & ((1_u64 << dist_extra) - 1)) as usize);
-        bitbuf >>= dist_extra;
-        bitsleft -= dist_extra;
-
-        if let Err(err) = copy_match_unknown(output, copy_distance, length, output_limit, max_dist)
-        {
-            reader.bitbuf = bitbuf;
-            reader.bitsleft = bitsleft;
-            reader.in_pos = in_pos;
-            return Err(err);
-        }
+        // SAFETY: every slot in `0..out_pos` has been initialized.
+        unsafe { output.set_len(out_pos) };
     }
 
     reader.bitbuf = bitbuf;
@@ -1977,6 +2107,45 @@ mod tests {
         let empty = Window::empty();
         let chunk = decode_chunk(&encoded, 0, InitialHistory::Known(&empty), 1, 1024).unwrap();
         assert_eq!(chunk.output.resolve(&empty).unwrap(), b"hellohellohello");
+    }
+
+    #[test]
+    fn fast_word_wide_match_copy_matches_naive_oracle() {
+        for distance in [1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 31, 257, WINDOW_SIZE] {
+            for length in [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 258] {
+                let prefix_len = distance.max(16);
+                let prefix: Vec<Symbol> = (0..prefix_len)
+                    .map(|i| {
+                        Symbol::from_encoded(if i % 5 == 0 {
+                            (WINDOW_SIZE + i) as u16
+                        } else {
+                            (i as u8) as u16
+                        })
+                    })
+                    .collect();
+
+                let mut expected = prefix.clone();
+                for _ in 0..length {
+                    let sym = expected[expected.len() - distance];
+                    expected.push(sym);
+                }
+
+                let mut actual = Vec::with_capacity(prefix_len + super::FAST_OUTPUT_SLACK);
+                actual.extend_from_slice(&prefix);
+                // SAFETY: `actual` has `FAST_OUTPUT_SLACK >= length + 8` spare capacity
+                // and `1 <= distance <= prefix_len`.
+                unsafe {
+                    super::copy_match_fast(
+                        actual.as_mut_ptr().cast::<u16>(),
+                        prefix_len,
+                        distance,
+                        length,
+                    );
+                    actual.set_len(prefix_len + length);
+                }
+                assert_eq!(actual, expected, "d={distance} l={length}");
+            }
+        }
     }
 
     #[test]

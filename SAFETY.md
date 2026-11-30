@@ -139,6 +139,21 @@ valid bits, covering any complete literal/length + distance + extra-bits
 sequence (at most 48 bits). The short end-of-input path is entirely safe Rust
 and retains the authoritative EOF checks.
 
+## Speculative output word-wide LZ77 copies
+
+In `decode_compressed_block_unknown`, the fast loop writes literal `Symbol`s
+and in-chunk LZ77 matches directly into the `Vec<Symbol>` spare capacity via
+`*mut u16` (`Symbol` is `#[repr(transparent)]` over `u16`). The loop maintains
+`out_pos <= output.capacity().min(output_limit).saturating_sub(258 + 16)`,
+proving that every literal store, max-length (258-symbol) match, and 8-symbol
+(`u128`) or 4-symbol (`u64`) overrun write stays strictly inside the live
+allocation and never exceeds `output_limit`. In `copy_match_fast`, every wide
+copy branch requires `distance >= width`, so each unaligned load reads only
+slots at indices `< out_pos + copied` that are already initialized. Matches
+referencing the predecessor window (`distance > out_pos`), buffer growth, and
+the tail within 274 symbols of `output_limit` sync `output.set_len(out_pos)`
+before leaving the fast loop, and `set_len` exposes only initialized elements.
+
 ## SIMD marker replacement
 
 The x86_64 implementation is called only after runtime SSE4.1 detection. Each
