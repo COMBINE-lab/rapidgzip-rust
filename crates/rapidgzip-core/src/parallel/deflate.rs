@@ -12,6 +12,26 @@ use std::sync::OnceLock;
 const MAX_BITS: usize = 15;
 pub(crate) const END_OF_BLOCK: usize = 256;
 
+const LITLEN_ROOT_BITS: usize = 10;
+const LITLEN_ROOT_SIZE: usize = 1 << LITLEN_ROOT_BITS;
+const LITLEN_ROOT_MASK: u64 = (LITLEN_ROOT_SIZE - 1) as u64;
+const LITLEN_TABLE_SIZE: usize = 1536;
+
+const DIST_ROOT_BITS: usize = 9;
+const DIST_ROOT_SIZE: usize = 1 << DIST_ROOT_BITS;
+const DIST_ROOT_MASK: u64 = (DIST_ROOT_SIZE - 1) as u64;
+const DIST_TABLE_SIZE: usize = 640;
+
+const PRECODE_BITS: usize = 7;
+const PRECODE_TABLE_SIZE: usize = 1 << PRECODE_BITS;
+const PRECODE_MASK: u64 = (PRECODE_TABLE_SIZE - 1) as u64;
+
+const ENTRY_LITERAL: u32 = 1 << 31;
+const ENTRY_SUBTABLE: u32 = 1 << 30;
+const ENTRY_EOB: u32 = 1 << 29;
+const ENTRY_INVALID: u32 = 1 << 28;
+const ENTRY_PAYLOAD_MASK: u32 = 0x7FFF;
+
 pub(crate) const LENGTH_BASE: [usize; 29] = [
     3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
     163, 195, 227, 258,
@@ -176,6 +196,450 @@ impl DeflateBits for BitReader<'_> {
     fn error(&self, error: Error) -> Self::Error {
         error
     }
+}
+
+struct FastBitReader<'a> {
+    bytes: &'a [u8],
+    in_pos: usize,
+    bitbuf: u64,
+    bitsleft: u32,
+}
+
+impl<'a> FastBitReader<'a> {
+    #[inline]
+    fn at(bytes: &'a [u8], bit_offset: usize) -> Result<Self, Error> {
+        if bit_offset > bytes.len().saturating_mul(8) {
+            return Err(Error::UnexpectedEof);
+        }
+        let mut reader = Self {
+            bytes,
+            in_pos: bit_offset / 8,
+            bitbuf: 0,
+            bitsleft: 0,
+        };
+        reader.refill();
+        let skip = (bit_offset % 8) as u32;
+        if skip != 0 {
+            if reader.bitsleft < skip {
+                return Err(Error::UnexpectedEof);
+            }
+            reader.bitbuf >>= skip;
+            reader.bitsleft -= skip;
+        }
+        Ok(reader)
+    }
+
+    #[inline(always)]
+    const fn position(&self) -> usize {
+        self.in_pos * 8 - self.bitsleft as usize
+    }
+
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.bytes.len().saturating_sub(self.in_pos) >= 8 {
+            // SAFETY: the length check proves that eight initialized bytes
+            // remain starting at `in_pos`. `bitsleft` is maintained in `0..=63`.
+            let word = unsafe {
+                std::ptr::read_unaligned(self.bytes.as_ptr().add(self.in_pos).cast::<u64>())
+            }
+            .to_le();
+            self.bitbuf |= word << self.bitsleft;
+            self.in_pos += ((63 - self.bitsleft) >> 3) as usize;
+            self.bitsleft |= 56;
+        } else {
+            self.refill_slow();
+        }
+    }
+
+    #[cold]
+    fn refill_slow(&mut self) {
+        debug_assert!(self.bitsleft <= 63);
+        self.bitbuf &= (1_u64 << self.bitsleft) - 1;
+        while self.bitsleft < 56 && self.in_pos < self.bytes.len() {
+            self.bitbuf |= u64::from(self.bytes[self.in_pos]) << self.bitsleft;
+            self.in_pos += 1;
+            self.bitsleft += 8;
+        }
+    }
+
+    #[inline(always)]
+    fn read_bits(&mut self, count: u8) -> Result<u32, Error> {
+        debug_assert!(count <= 24);
+        if self.bitsleft < u32::from(count) {
+            self.refill();
+            if self.bitsleft < u32::from(count) {
+                return Err(Error::UnexpectedEof);
+            }
+        }
+        let mask = (1_u64 << count) - 1;
+        let value = (self.bitbuf & mask) as u32;
+        self.bitbuf >>= count;
+        self.bitsleft -= u32::from(count);
+        Ok(value)
+    }
+
+    #[inline(always)]
+    fn align_to_byte(&mut self) {
+        let drop = self.bitsleft & 7;
+        self.bitbuf >>= drop;
+        self.bitsleft -= drop;
+    }
+
+    fn read_stored_slice(&mut self, len: usize) -> Result<&'a [u8], Error> {
+        debug_assert_eq!(self.bitsleft & 7, 0);
+        let byte_pos = self.in_pos - (self.bitsleft as usize / 8);
+        let Some(end) = byte_pos.checked_add(len) else {
+            return Err(Error::UnexpectedEof);
+        };
+        if end > self.bytes.len() {
+            return Err(Error::UnexpectedEof);
+        }
+        self.in_pos = end;
+        self.bitbuf = 0;
+        self.bitsleft = 0;
+        Ok(&self.bytes[byte_pos..end])
+    }
+}
+
+struct FastTables {
+    litlen: [u32; LITLEN_TABLE_SIZE],
+    dist: [u32; DIST_TABLE_SIZE],
+}
+
+impl FastTables {
+    const fn new() -> Self {
+        Self {
+            litlen: [ENTRY_INVALID; LITLEN_TABLE_SIZE],
+            dist: [ENTRY_INVALID; DIST_TABLE_SIZE],
+        }
+    }
+}
+
+fn validate_code_lengths(lengths: &[u8]) -> Result<([u16; MAX_BITS + 1], usize), Error> {
+    let mut counts = [0_u16; MAX_BITS + 1];
+    let mut max_len = 0_usize;
+    let mut symbol_count = 0_usize;
+    for &length in lengths {
+        let len = usize::from(length);
+        if len > MAX_BITS {
+            return Err(Error::InvalidHuffmanTree);
+        }
+        if len != 0 {
+            counts[len] += 1;
+            symbol_count += 1;
+            if len > max_len {
+                max_len = len;
+            }
+        }
+    }
+    if symbol_count == 0 {
+        return Err(Error::InvalidHuffmanTree);
+    }
+    let mut remaining = 1_i32;
+    for &count in counts.iter().skip(1) {
+        remaining = remaining * 2 - i32::from(count);
+        if remaining < 0 {
+            return Err(Error::InvalidHuffmanTree);
+        }
+    }
+    if remaining != 0 && !(symbol_count == 1 && counts[1] == 1) {
+        return Err(Error::InvalidHuffmanTree);
+    }
+    Ok((counts, max_len))
+}
+
+fn build_fast_table<const ROOT_BITS: usize, F>(
+    lengths: &[u8],
+    entries: &mut [u32],
+    encode_payload: F,
+) -> Result<(), Error>
+where
+    F: Fn(usize) -> u32,
+{
+    let (counts, max_len) = validate_code_lengths(lengths)?;
+    let root_size = 1_usize << ROOT_BITS;
+    entries[..root_size].fill(ENTRY_INVALID);
+
+    let mut next_code = [0_u16; MAX_BITS + 1];
+    let mut code = 0_u16;
+    for bits in 1..=MAX_BITS {
+        code = (code + counts[bits - 1]) << 1;
+        next_code[bits] = code;
+    }
+
+    let mut long_syms = [(0_u16, 0_u8, 0_u32); 288];
+    let mut long_count = 0_usize;
+
+    for (symbol, &length) in lengths.iter().enumerate() {
+        if length == 0 {
+            continue;
+        }
+        let len = usize::from(length);
+        let canonical = next_code[len];
+        next_code[len] += 1;
+        let payload = encode_payload(symbol);
+
+        if len <= ROOT_BITS {
+            let entry = if payload == ENTRY_INVALID {
+                ENTRY_INVALID
+            } else {
+                payload | (len as u32)
+            };
+            let rev = usize::from(reverse_low_bits(canonical, len));
+            let step = 1_usize << len;
+            let mut idx = rev;
+            while idx < root_size {
+                entries[idx] = entry;
+                idx += step;
+            }
+        } else {
+            long_syms[long_count] = (canonical, length, payload);
+            long_count += 1;
+        }
+    }
+
+    if max_len > ROOT_BITS {
+        let mut sub_bits_by_prefix = [0_u8; 1 << LITLEN_ROOT_BITS];
+        for &(canonical, length, _) in &long_syms[..long_count] {
+            let sub_len = length - ROOT_BITS as u8;
+            let prefix = usize::from(reverse_low_bits(canonical >> sub_len, ROOT_BITS));
+            if sub_len > sub_bits_by_prefix[prefix] {
+                sub_bits_by_prefix[prefix] = sub_len;
+            }
+        }
+
+        let mut next_free = root_size;
+        for &(canonical, length, _) in &long_syms[..long_count] {
+            let sub_len = length - ROOT_BITS as u8;
+            let prefix = usize::from(reverse_low_bits(canonical >> sub_len, ROOT_BITS));
+            if (entries[prefix] & ENTRY_SUBTABLE) == 0 {
+                let sub_bits = sub_bits_by_prefix[prefix];
+                let sub_size = 1_usize << sub_bits;
+                if next_free + sub_size > entries.len() {
+                    return Err(Error::InvalidHuffmanTree);
+                }
+                entries[prefix] = ENTRY_SUBTABLE
+                    | ((next_free as u32) << 8)
+                    | (u32::from(sub_bits) << 4)
+                    | (ROOT_BITS as u32);
+                next_free += sub_size;
+            }
+        }
+
+        for &(canonical, length, payload) in &long_syms[..long_count] {
+            let sub_len = usize::from(length) - ROOT_BITS;
+            let prefix = usize::from(reverse_low_bits(canonical >> sub_len, ROOT_BITS));
+            let root_entry = entries[prefix];
+            let sub_offset = ((root_entry >> 8) & ENTRY_PAYLOAD_MASK) as usize;
+            let sub_bits = ((root_entry >> 4) & 0xF) as usize;
+            let sub_size = 1_usize << sub_bits;
+            let sub_code = canonical & ((1_u16 << sub_len) - 1);
+            let sub_rev = usize::from(reverse_low_bits(sub_code, sub_len));
+            let sub_entry = if payload == ENTRY_INVALID {
+                ENTRY_INVALID
+            } else {
+                payload | (sub_len as u32)
+            };
+            let step = 1_usize << sub_len;
+            let mut idx = sub_rev;
+            while idx < sub_size {
+                entries[sub_offset + idx] = sub_entry;
+                idx += step;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[inline(always)]
+fn encode_litlen_payload(symbol: usize) -> u32 {
+    match symbol {
+        0..=255 => ENTRY_LITERAL | ((symbol as u32) << 8),
+        END_OF_BLOCK => ENTRY_EOB,
+        257..=285 => {
+            let idx = symbol - 257;
+            ((LENGTH_BASE[idx] as u32) << 8) | (u32::from(LENGTH_EXTRA[idx]) << 4)
+        }
+        _ => ENTRY_INVALID,
+    }
+}
+
+#[inline(always)]
+fn encode_dist_payload(symbol: usize) -> u32 {
+    if symbol < DISTANCE_BASE.len() {
+        ((DISTANCE_BASE[symbol] as u32) << 8) | (u32::from(DISTANCE_EXTRA[symbol]) << 4)
+    } else {
+        ENTRY_INVALID
+    }
+}
+
+fn fixed_fast_tables() -> &'static FastTables {
+    static TABLES: OnceLock<FastTables> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut literal_lengths = [0_u8; 288];
+        literal_lengths[..144].fill(8);
+        literal_lengths[144..256].fill(9);
+        literal_lengths[256..280].fill(7);
+        literal_lengths[280..].fill(8);
+        let distance_lengths = [5_u8; 32];
+        let mut tables = FastTables::new();
+        build_fast_table::<LITLEN_ROOT_BITS, _>(
+            &literal_lengths,
+            &mut tables.litlen,
+            encode_litlen_payload,
+        )
+        .expect("RFC 1951 fixed literal tree is valid");
+        build_fast_table::<DIST_ROOT_BITS, _>(
+            &distance_lengths,
+            &mut tables.dist,
+            encode_dist_payload,
+        )
+        .expect("RFC 1951 fixed distance tree is valid");
+        tables
+    })
+}
+
+fn read_dynamic_lengths_fast(
+    reader: &mut FastBitReader<'_>,
+    lengths: &mut [u8; 320],
+) -> Result<(usize, usize), Error> {
+    let literal_count = 257 + reader.read_bits(5)? as usize;
+    let distance_count = 1 + reader.read_bits(5)? as usize;
+    let precode_count = 4 + reader.read_bits(4)? as usize;
+    if literal_count > 286 || distance_count > 32 {
+        return Err(Error::InvalidCodeLengths);
+    }
+
+    let mut precode_lengths = [0_u8; 19];
+    for &symbol in PRECODE_ORDER.iter().take(precode_count) {
+        precode_lengths[symbol] = reader.read_bits(3)? as u8;
+    }
+
+    let (counts, max_len) = validate_code_lengths(&precode_lengths)?;
+    if max_len > PRECODE_BITS {
+        return Err(Error::InvalidHuffmanTree);
+    }
+    let mut next_code = [0_u16; MAX_BITS + 1];
+    let mut code = 0_u16;
+    for bits in 1..=PRECODE_BITS {
+        code = (code + counts[bits - 1]) << 1;
+        next_code[bits] = code;
+    }
+    let mut precode_table = [u16::MAX; PRECODE_TABLE_SIZE];
+    for (symbol, &length) in precode_lengths.iter().enumerate() {
+        if length == 0 {
+            continue;
+        }
+        let len = usize::from(length);
+        let canonical = next_code[len];
+        next_code[len] += 1;
+        let rev = usize::from(reverse_low_bits(canonical, len));
+        let packed = (u16::from(length) << 8) | (symbol as u16);
+        let step = 1_usize << len;
+        let mut idx = rev;
+        while idx < PRECODE_TABLE_SIZE {
+            precode_table[idx] = packed;
+            idx += step;
+        }
+    }
+
+    let target_count = literal_count + distance_count;
+    let mut out_len = 0_usize;
+    while out_len < target_count {
+        if reader.bitsleft < 14 {
+            reader.refill();
+        }
+        let packed = precode_table[(reader.bitbuf & PRECODE_MASK) as usize];
+        if packed == u16::MAX {
+            return Err(Error::InvalidSymbol);
+        }
+        let bits = (packed >> 8) as u32;
+        if bits > reader.bitsleft {
+            return Err(Error::UnexpectedEof);
+        }
+        reader.bitbuf >>= bits;
+        reader.bitsleft -= bits;
+
+        match packed & 0xFF {
+            value @ 0..=15 => {
+                lengths[out_len] = value as u8;
+                out_len += 1;
+            }
+            16 => {
+                if out_len == 0 {
+                    return Err(Error::InvalidCodeLengths);
+                }
+                let previous = lengths[out_len - 1];
+                let repetitions = 3 + reader.read_bits(2)? as usize;
+                if out_len + repetitions > target_count {
+                    return Err(Error::InvalidCodeLengths);
+                }
+                lengths[out_len..out_len + repetitions].fill(previous);
+                out_len += repetitions;
+            }
+            17 => {
+                let repetitions = 3 + reader.read_bits(3)? as usize;
+                if out_len + repetitions > target_count {
+                    return Err(Error::InvalidCodeLengths);
+                }
+                lengths[out_len..out_len + repetitions].fill(0);
+                out_len += repetitions;
+            }
+            18 => {
+                let repetitions = 11 + reader.read_bits(7)? as usize;
+                if out_len + repetitions > target_count {
+                    return Err(Error::InvalidCodeLengths);
+                }
+                lengths[out_len..out_len + repetitions].fill(0);
+                out_len += repetitions;
+            }
+            _ => return Err(Error::InvalidSymbol),
+        }
+    }
+    if lengths[END_OF_BLOCK] == 0 {
+        return Err(Error::InvalidCodeLengths);
+    }
+    if distance_count > 30
+        && lengths[literal_count + 30..target_count]
+            .iter()
+            .any(|&length| length != 0)
+    {
+        return Err(Error::InvalidCodeLengths);
+    }
+    Ok((literal_count, target_count))
+}
+
+fn load_dynamic_fast_tables(
+    reader: &mut FastBitReader<'_>,
+    tables: &mut FastTables,
+) -> Result<(), Error> {
+    let mut lengths = [0_u8; 320];
+    let (literal_count, target_count) = read_dynamic_lengths_fast(reader, &mut lengths)?;
+    build_fast_table::<LITLEN_ROOT_BITS, _>(
+        &lengths[..literal_count],
+        &mut tables.litlen,
+        encode_litlen_payload,
+    )?;
+    build_fast_table::<DIST_ROOT_BITS, _>(
+        &lengths[literal_count..target_count],
+        &mut tables.dist,
+        encode_dist_payload,
+    )?;
+    Ok(())
+}
+
+fn validate_dynamic_header_fast(bytes: &[u8], offset: usize) -> bool {
+    let Ok(mut reader) = FastBitReader::at(bytes, offset + 3) else {
+        return false;
+    };
+    let mut lengths = [0_u8; 320];
+    let Ok((literal_count, target_count)) = read_dynamic_lengths_fast(&mut reader, &mut lengths)
+    else {
+        return false;
+    };
+    validate_code_lengths(&lengths[..literal_count]).is_ok()
+        && validate_code_lengths(&lengths[literal_count..target_count]).is_ok()
 }
 
 #[inline(always)]
@@ -600,64 +1064,194 @@ fn copy_match_unknown(
 }
 
 fn decode_compressed_block_unknown(
-    reader: &mut BitReader<'_>,
-    literal: &Huffman,
-    distance: &Huffman,
+    reader: &mut FastBitReader<'_>,
+    tables: &FastTables,
     output: &mut Vec<Symbol>,
     output_limit: usize,
     maximum_distance: usize,
 ) -> Result<(), Error> {
-    loop {
-        let symbol = literal.decode(reader)?;
-        match symbol {
-            0..=255 => {
-                if output.len() >= output_limit {
-                    return Err(Error::OutputLimit);
-                }
-                output.push(Symbol::literal(symbol as u8));
-            }
-            END_OF_BLOCK => return Ok(()),
-            257..=285 => {
-                let length_index = symbol - 257;
-                let length = LENGTH_BASE[length_index]
-                    + reader.read_bits(LENGTH_EXTRA[length_index])? as usize;
-                let distance_symbol = distance.decode(reader)?;
-                if distance_symbol >= DISTANCE_BASE.len() {
-                    return Err(Error::InvalidDistance);
-                }
-                let copy_distance = DISTANCE_BASE[distance_symbol]
-                    + reader.read_bits(DISTANCE_EXTRA[distance_symbol])? as usize;
-                copy_match_unknown(
-                    output,
-                    copy_distance,
-                    length,
-                    output_limit,
-                    maximum_distance,
-                )?;
-            }
-            _ => return Err(Error::InvalidSymbol),
+    let mut bitbuf = reader.bitbuf;
+    let mut bitsleft = reader.bitsleft;
+    let mut in_pos = reader.in_pos;
+    let bytes = reader.bytes;
+    let max_dist = maximum_distance.min(WINDOW_SIZE);
+
+    while bytes.len().saturating_sub(in_pos) >= 8 {
+        // SAFETY: the loop condition proves eight initialized bytes remain at
+        // `in_pos`. `bitsleft` is maintained in `0..=63`.
+        let word =
+            unsafe { std::ptr::read_unaligned(bytes.as_ptr().add(in_pos).cast::<u64>()) }.to_le();
+        bitbuf |= word << bitsleft;
+        in_pos += ((63 - bitsleft) >> 3) as usize;
+        bitsleft |= 56;
+
+        let mut entry = tables.litlen[(bitbuf & LITLEN_ROOT_MASK) as usize];
+        if (entry & ENTRY_SUBTABLE) != 0 {
+            bitbuf >>= LITLEN_ROOT_BITS;
+            bitsleft -= LITLEN_ROOT_BITS as u32;
+            let sub_offset = ((entry >> 8) & ENTRY_PAYLOAD_MASK) as usize;
+            let sub_mask = (1_u64 << ((entry >> 4) & 0xF)) - 1;
+            entry = tables.litlen[sub_offset + (bitbuf & sub_mask) as usize];
         }
+        let bits = entry & 0xF;
+        bitbuf >>= bits;
+        bitsleft -= bits;
+
+        if (entry as i32) < 0 {
+            if output.len() >= output_limit {
+                reader.bitbuf = bitbuf;
+                reader.bitsleft = bitsleft;
+                reader.in_pos = in_pos;
+                return Err(Error::OutputLimit);
+            }
+            output.push(Symbol::literal(((entry >> 8) & 0xFF) as u8));
+            continue;
+        }
+        if (entry & (ENTRY_EOB | ENTRY_INVALID)) != 0 {
+            reader.bitbuf = bitbuf;
+            reader.bitsleft = bitsleft;
+            reader.in_pos = in_pos;
+            if (entry & ENTRY_EOB) != 0 {
+                return Ok(());
+            }
+            return Err(Error::InvalidSymbol);
+        }
+
+        let extra = (entry >> 4) & 0xF;
+        let length = ((entry >> 8) as usize) + ((bitbuf & ((1_u64 << extra) - 1)) as usize);
+        bitbuf >>= extra;
+        bitsleft -= extra;
+
+        let mut dist_entry = tables.dist[(bitbuf & DIST_ROOT_MASK) as usize];
+        if (dist_entry & ENTRY_SUBTABLE) != 0 {
+            bitbuf >>= DIST_ROOT_BITS;
+            bitsleft -= DIST_ROOT_BITS as u32;
+            let sub_offset = ((dist_entry >> 8) & ENTRY_PAYLOAD_MASK) as usize;
+            let sub_mask = (1_u64 << ((dist_entry >> 4) & 0xF)) - 1;
+            dist_entry = tables.dist[sub_offset + (bitbuf & sub_mask) as usize];
+        }
+        if (dist_entry & ENTRY_INVALID) != 0 {
+            reader.bitbuf = bitbuf;
+            reader.bitsleft = bitsleft;
+            reader.in_pos = in_pos;
+            return Err(Error::InvalidDistance);
+        }
+        let dist_bits = dist_entry & 0xF;
+        bitbuf >>= dist_bits;
+        bitsleft -= dist_bits;
+        let dist_extra = (dist_entry >> 4) & 0xF;
+        let copy_distance =
+            ((dist_entry >> 8) as usize) + ((bitbuf & ((1_u64 << dist_extra) - 1)) as usize);
+        bitbuf >>= dist_extra;
+        bitsleft -= dist_extra;
+
+        if let Err(err) = copy_match_unknown(output, copy_distance, length, output_limit, max_dist)
+        {
+            reader.bitbuf = bitbuf;
+            reader.bitsleft = bitsleft;
+            reader.in_pos = in_pos;
+            return Err(err);
+        }
+    }
+
+    reader.bitbuf = bitbuf;
+    reader.bitsleft = bitsleft;
+    reader.in_pos = in_pos;
+
+    loop {
+        reader.refill();
+        let mut entry = tables.litlen[(reader.bitbuf & LITLEN_ROOT_MASK) as usize];
+        if (entry & ENTRY_SUBTABLE) != 0 {
+            if reader.bitsleft < LITLEN_ROOT_BITS as u32 {
+                return Err(Error::UnexpectedEof);
+            }
+            reader.bitbuf >>= LITLEN_ROOT_BITS;
+            reader.bitsleft -= LITLEN_ROOT_BITS as u32;
+            let sub_offset = ((entry >> 8) & ENTRY_PAYLOAD_MASK) as usize;
+            let sub_mask = (1_u64 << ((entry >> 4) & 0xF)) - 1;
+            entry = tables.litlen[sub_offset + (reader.bitbuf & sub_mask) as usize];
+        }
+        if (entry & ENTRY_INVALID) != 0 {
+            return Err(Error::InvalidSymbol);
+        }
+        let bits = entry & 0xF;
+        if bits > reader.bitsleft {
+            return Err(Error::UnexpectedEof);
+        }
+        reader.bitbuf >>= bits;
+        reader.bitsleft -= bits;
+
+        if (entry as i32) < 0 {
+            if output.len() >= output_limit {
+                return Err(Error::OutputLimit);
+            }
+            output.push(Symbol::literal(((entry >> 8) & 0xFF) as u8));
+            continue;
+        }
+        if (entry & ENTRY_EOB) != 0 {
+            return Ok(());
+        }
+
+        let extra = (entry >> 4) & 0xF;
+        if extra > reader.bitsleft {
+            return Err(Error::UnexpectedEof);
+        }
+        let length = ((entry >> 8) as usize) + ((reader.bitbuf & ((1_u64 << extra) - 1)) as usize);
+        reader.bitbuf >>= extra;
+        reader.bitsleft -= extra;
+
+        reader.refill();
+        let mut dist_entry = tables.dist[(reader.bitbuf & DIST_ROOT_MASK) as usize];
+        if (dist_entry & ENTRY_SUBTABLE) != 0 {
+            if reader.bitsleft < DIST_ROOT_BITS as u32 {
+                return Err(Error::UnexpectedEof);
+            }
+            reader.bitbuf >>= DIST_ROOT_BITS;
+            reader.bitsleft -= DIST_ROOT_BITS as u32;
+            let sub_offset = ((dist_entry >> 8) & ENTRY_PAYLOAD_MASK) as usize;
+            let sub_mask = (1_u64 << ((dist_entry >> 4) & 0xF)) - 1;
+            dist_entry = tables.dist[sub_offset + (reader.bitbuf & sub_mask) as usize];
+        }
+        if (dist_entry & ENTRY_INVALID) != 0 {
+            return Err(Error::InvalidDistance);
+        }
+        let dist_bits = dist_entry & 0xF;
+        if dist_bits > reader.bitsleft {
+            return Err(Error::UnexpectedEof);
+        }
+        reader.bitbuf >>= dist_bits;
+        reader.bitsleft -= dist_bits;
+        let dist_extra = (dist_entry >> 4) & 0xF;
+        if dist_extra > reader.bitsleft {
+            return Err(Error::UnexpectedEof);
+        }
+        let copy_distance =
+            ((dist_entry >> 8) as usize) + ((reader.bitbuf & ((1_u64 << dist_extra) - 1)) as usize);
+        reader.bitbuf >>= dist_extra;
+        reader.bitsleft -= dist_extra;
+
+        copy_match_unknown(output, copy_distance, length, output_limit, max_dist)?;
     }
 }
 
 fn decode_stored_block_unknown(
-    reader: &mut BitReader<'_>,
+    reader: &mut FastBitReader<'_>,
     output: &mut Vec<Symbol>,
     output_limit: usize,
 ) -> Result<(), Error> {
     reader.align_to_byte();
-    let length = reader.read_bits(16)? as u16;
-    let complement = reader.read_bits(16)? as u16;
+    let header = reader.read_stored_slice(4)?;
+    let length = u16::from_le_bytes([header[0], header[1]]);
+    let complement = u16::from_le_bytes([header[2], header[3]]);
     if length != !complement {
         return Err(Error::InvalidStoredLength);
     }
     if usize::from(length) > output_limit.saturating_sub(output.len()) {
         return Err(Error::OutputLimit);
     }
-    output.reserve(usize::from(length));
-    for _ in 0..length {
-        output.push(Symbol::literal(reader.read_bits(8)? as u8));
-    }
+    let payload = reader.read_stored_slice(usize::from(length))?;
+    output.reserve(payload.len());
+    output.extend(payload.iter().map(|&byte| Symbol::literal(byte)));
     Ok(())
 }
 
@@ -683,30 +1277,28 @@ fn decode_to_estimated_boundary_unknown(
     if estimated_stop_bit <= start_bit {
         return Err(Error::BoundaryMismatch);
     }
-    let mut reader = BitReader::at(bytes, start_bit)?;
+    let mut reader = FastBitReader::at(bytes, start_bit)?;
     let mut marked = Vec::new();
+    let mut dynamic_tables = FastTables::new();
 
     loop {
         let reached_stream_end = reader.read_bits(1)? != 0;
         match reader.read_bits(2)? {
             0 => decode_stored_block_unknown(&mut reader, &mut marked, maximum_output)?,
             1 => {
-                let (literal, distance) = fixed_trees();
                 decode_compressed_block_unknown(
                     &mut reader,
-                    literal,
-                    distance,
+                    fixed_fast_tables(),
                     &mut marked,
                     maximum_output,
                     maximum_distance,
                 )?;
             }
             2 => {
-                let (literal, distance) = dynamic_trees(&mut reader)?;
+                load_dynamic_fast_tables(&mut reader, &mut dynamic_tables)?;
                 decode_compressed_block_unknown(
                     &mut reader,
-                    &literal,
-                    &distance,
+                    &dynamic_tables,
                     &mut marked,
                     maximum_output,
                     maximum_distance,
@@ -1120,11 +1712,7 @@ pub(crate) fn find_next_structural_candidate(
                     literal_delta <= 29
                         && distance_delta <= 29
                         && valid_precode_shape(bytes, offset)
-                        && {
-                            let mut tree =
-                                BitReader::at(bytes, offset + 3).expect("offset was range checked");
-                            dynamic_trees(&mut tree).is_ok()
-                        }
+                        && validate_dynamic_header_fast(bytes, offset)
                 }
                 _ => false,
             };

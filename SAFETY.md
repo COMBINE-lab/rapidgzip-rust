@@ -128,14 +128,16 @@ randomized contents, and every starting-address displacement from zero through
 
 ## Native DEFLATE bit loads
 
-The production bit reader and analyzer refill path perform an unaligned `u64`
-load only after proving that eight bytes remain beginning at the requested
-offset.
+The production bit reader, the speculative `FastBitReader`, and the analyzer
+refill path perform an unaligned `u64` load only after proving that eight bytes
+remain beginning at the requested offset.
 `read_unaligned` removes the alignment requirement; conversion with `to_le`
-gives the RFC 1951 stream bit order on every target. A read requests at most 24
-bits and a peek at most 15, so either fits in the loaded word even at the
-largest seven-bit starting shift. The short end-of-input path is entirely safe
-Rust and retains the authoritative EOF checks.
+gives the RFC 1951 stream bit order on every target. In `FastBitReader`,
+`bitsleft` is maintained in `0..=63` so branchless refill (`bitbuf |= word <<
+bitsleft; bitsleft |= 56`) never shifts out of range and guarantees at least 56
+valid bits, covering any complete literal/length + distance + extra-bits
+sequence (at most 48 bits). The short end-of-input path is entirely safe Rust
+and retains the authoritative EOF checks.
 
 ## SIMD marker replacement
 
