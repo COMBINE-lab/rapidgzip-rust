@@ -118,6 +118,9 @@ mod tests {
         assert!(!should_probe(1, 64, 64 * mib));
         assert!(!should_probe(2, 3, 40 * mib));
         assert!(!should_probe(2, 15, 15 * mib));
+        assert!(!should_probe(2, 16, 16 * mib - 1));
+        assert!(!should_probe(2, 3, 16 * mib));
+        assert!(should_probe(2, 4, 16 * mib));
         assert!(should_probe(2, 16, 16 * mib));
         assert!(!should_probe(4, 7, 40 * mib));
         assert!(should_probe(4, 16, 16 * mib));
