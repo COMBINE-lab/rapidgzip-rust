@@ -404,6 +404,7 @@ where
     }
 
     if max_len > ROOT_BITS {
+        const { assert!(ROOT_BITS <= LITLEN_ROOT_BITS) };
         let mut sub_bits_by_prefix = [0_u8; 1 << LITLEN_ROOT_BITS];
         for &(canonical, length, _) in &long_syms[..long_count] {
             let sub_len = length - ROOT_BITS as u8;
@@ -1485,27 +1486,6 @@ pub(crate) fn decode_to_estimated_boundary_unknown_reusing(
     }
 }
 
-#[allow(dead_code)]
-fn decode_to_estimated_boundary_unknown(
-    bytes: &[u8],
-    start_bit: usize,
-    estimated_stop_bit: usize,
-    maximum_output: usize,
-    maximum_distance: usize,
-) -> Result<Chunk, Error> {
-    let mut dynamic_tables = FastTables::new();
-    decode_to_estimated_boundary_unknown_reusing(
-        bytes,
-        start_bit,
-        estimated_stop_bit,
-        maximum_output,
-        maximum_distance,
-        Vec::new(),
-        &mut dynamic_tables,
-    )
-    .map_err(|(err, _)| err)
-}
-
 #[cfg(test)]
 #[inline(always)]
 fn emit_marked(
@@ -2278,5 +2258,492 @@ mod tests {
             resolved.extend_from_slice(&backend);
             assert_eq!(actual, predecessor.advanced_by(&resolved));
         }
+    }
+
+    struct BitWriter {
+        bytes: Vec<u8>,
+        bitbuf: u64,
+        bitcount: u32,
+    }
+
+    impl BitWriter {
+        fn new() -> Self {
+            Self {
+                bytes: Vec::new(),
+                bitbuf: 0,
+                bitcount: 0,
+            }
+        }
+
+        fn write_bits(&mut self, value: u32, count: u8) {
+            let mask = (1_u64 << count) - 1;
+            self.bitbuf |= (u64::from(value) & mask) << self.bitcount;
+            self.bitcount += u32::from(count);
+            while self.bitcount >= 8 {
+                self.bytes.push(self.bitbuf as u8);
+                self.bitbuf >>= 8;
+                self.bitcount -= 8;
+            }
+        }
+
+        fn write_code(&mut self, code: (u16, u8)) {
+            let (canonical, len) = code;
+            let rev = super::reverse_low_bits(canonical, usize::from(len));
+            self.write_bits(u32::from(rev), len);
+        }
+
+        fn align_to_byte(&mut self) {
+            if self.bitcount > 0 {
+                self.bytes.push(self.bitbuf as u8);
+                self.bitbuf = 0;
+                self.bitcount = 0;
+            }
+        }
+
+        fn write_bytes(&mut self, data: &[u8]) {
+            self.align_to_byte();
+            self.bytes.extend_from_slice(data);
+        }
+
+        fn finish(mut self) -> Vec<u8> {
+            self.align_to_byte();
+            self.bytes
+        }
+    }
+
+    fn canonical_codes(lengths: &[u8]) -> Vec<(u16, u8)> {
+        let (counts, _) = super::validate_code_lengths(lengths).expect("valid test tree");
+        let mut next_code = [0_u16; super::MAX_BITS + 1];
+        let mut code = 0_u16;
+        for bits in 1..=super::MAX_BITS {
+            code = (code + counts[bits - 1]) << 1;
+            next_code[bits] = code;
+        }
+        lengths
+            .iter()
+            .map(|&length| {
+                if length == 0 {
+                    (0, 0)
+                } else {
+                    let c = next_code[usize::from(length)];
+                    next_code[usize::from(length)] += 1;
+                    (c, length)
+                }
+            })
+            .collect()
+    }
+
+    fn write_dynamic_header(
+        writer: &mut BitWriter,
+        bfinal: bool,
+        litlen_lengths: &[u8],
+        dist_lengths: &[u8],
+    ) {
+        writer.write_bits(u32::from(bfinal), 1);
+        writer.write_bits(2, 2);
+        writer.write_bits((litlen_lengths.len() - 257) as u32, 5);
+        writer.write_bits((dist_lengths.len() - 1) as u32, 5);
+        writer.write_bits(15, 4); // all 19 precode entries
+
+        // Precode alphabet: symbols 0..=15 all have length 4 (complete tree),
+        // symbols 16..=18 are unused.
+        let mut precode_lengths = [0_u8; 19];
+        precode_lengths[..16].fill(4);
+        for &symbol in &super::PRECODE_ORDER {
+            writer.write_bits(u32::from(precode_lengths[symbol]), 3);
+        }
+        let precode_codes = canonical_codes(&precode_lengths);
+        for &len in litlen_lengths.iter().chain(dist_lengths.iter()) {
+            writer.write_code(precode_codes[usize::from(len)]);
+        }
+    }
+
+    fn decode_reference_unknown(
+        bytes: &[u8],
+        start_bit: usize,
+        estimated_stop_bit: usize,
+        maximum_output: usize,
+        maximum_distance: usize,
+    ) -> Result<super::Chunk, super::Error> {
+        if estimated_stop_bit <= start_bit {
+            return Err(super::Error::BoundaryMismatch);
+        }
+        let mut reader = super::BitReader::at(bytes, start_bit)?;
+        let mut history = super::History::unknown();
+        let mut output = super::DecodedBuffer::with_capacity(0);
+
+        loop {
+            let reached_stream_end = reader.read_bits(1)? != 0;
+            match reader.read_bits(2)? {
+                0 => super::decode_stored_block(
+                    &mut reader,
+                    &mut history,
+                    &mut output,
+                    maximum_output,
+                )?,
+                1 => {
+                    let (literal, distance) = super::fixed_trees();
+                    super::decode_compressed_block(
+                        &mut reader,
+                        literal,
+                        distance,
+                        &mut history,
+                        &mut output,
+                        maximum_output,
+                        maximum_distance,
+                    )?;
+                }
+                2 => {
+                    let (literal, distance) = super::dynamic_trees(&mut reader)?;
+                    super::decode_compressed_block(
+                        &mut reader,
+                        &literal,
+                        &distance,
+                        &mut history,
+                        &mut output,
+                        maximum_output,
+                        maximum_distance,
+                    )?;
+                }
+                _ => return Err(super::Error::InvalidBlockType),
+            }
+
+            if reached_stream_end {
+                reader.align_to_byte();
+                return Ok(super::Chunk {
+                    start_bit,
+                    end_bit: reader.position(),
+                    output: output.finish(),
+                    reached_stream_end: true,
+                    backend_continuation: None,
+                });
+            }
+            if reader.position() >= estimated_stop_bit {
+                return Ok(super::Chunk {
+                    start_bit,
+                    end_bit: reader.position(),
+                    output: output.finish(),
+                    reached_stream_end: false,
+                    backend_continuation: None,
+                });
+            }
+            if !history.contains_markers() {
+                return Ok(super::Chunk {
+                    start_bit,
+                    end_bit: reader.position(),
+                    output: output.finish(),
+                    reached_stream_end: false,
+                    backend_continuation: Some(history.literal_window()),
+                });
+            }
+        }
+    }
+
+    fn build_deep_subtable_stream(pad_bits: u8, include_trailing_blocks: bool) -> Vec<u8> {
+        let mut writer = BitWriter::new();
+        if pad_bits > 0 {
+            writer.write_bits(0xAA, pad_bits);
+        }
+
+        // Skewed 15-bit complete litlen tree: covers root literals (1..=10 bits),
+        // subtable literals (11 & 14 bits), subtable length symbols (12, 13, 15 bits),
+        // and a 15-bit subtable END_OF_BLOCK.
+        let mut litlen_lengths = [0_u8; 286];
+        for (idx, len) in (1_u8..=10).enumerate() {
+            litlen_lengths[b'A' as usize + idx] = len;
+        }
+        litlen_lengths[b'Z' as usize] = 11;
+        litlen_lengths[257] = 12; // length 3, 0 extra
+        litlen_lengths[285] = 13; // length 258, 0 extra
+        litlen_lengths[b'!' as usize] = 14;
+        litlen_lengths[284] = 15; // length 227..=257, 5 extra (48-bit worst-case match)
+        litlen_lengths[super::END_OF_BLOCK] = 15;
+
+        // Skewed 15-bit complete distance tree: covers short overlapping distances
+        // (1, 2, 3, 4, 7, 8) and 15-bit subtable distance symbol 29 (13 extra bits).
+        let mut dist_lengths = [0_u8; 30];
+        let dist_syms = [
+            (0_usize, 1_u8),
+            (1, 2),
+            (2, 3),
+            (3, 4),
+            (5, 5),
+            (7, 6),
+            (8, 7),
+            (9, 8),
+            (10, 9),
+            (11, 10),
+            (12, 11),
+            (13, 12),
+            (14, 13),
+            (28, 14),
+            (29, 15),
+            (4, 15),
+        ];
+        for (sym, len) in dist_syms {
+            dist_lengths[sym] = len;
+        }
+
+        let litlen_codes = canonical_codes(&litlen_lengths);
+        let dist_codes = canonical_codes(&dist_lengths);
+
+        write_dynamic_header(
+            &mut writer,
+            !include_trailing_blocks,
+            &litlen_lengths,
+            &dist_lengths,
+        );
+
+        // Predecessor-window match via 15-bit length (284 + 5 extra = 230) and
+        // 15-bit distance (29 + 13 extra = 30000): worst-case 48 bits in one match.
+        writer.write_code(litlen_codes[284]);
+        writer.write_bits(3, 5); // 227 + 3 = 230
+        writer.write_code(dist_codes[29]);
+        writer.write_bits((30_000 - super::DISTANCE_BASE[29]) as u32, 13);
+
+        // Back-to-back root literals and subtable literals.
+        for &byte in b"ABCDEFGHIJZ!AAABBB" {
+            writer.write_code(litlen_codes[usize::from(byte)]);
+        }
+
+        // Overlapping in-chunk matches for distances 1, 2, 3, 4, 5, 7, 8, 16.
+        for (dist_sym, dist_extra_val, dist_extra_bits, len_sym) in [
+            (0_usize, 0_u32, 0_u8, 257_usize), // d=1, l=3
+            (1, 0, 0, 285),                    // d=2, l=258
+            (2, 0, 0, 257),                    // d=3, l=3
+            (3, 0, 0, 285),                    // d=4, l=258
+            (4, 0, 1, 257),                    // d=5 (15-bit subtable dist), l=3
+            (5, 0, 1, 257),                    // d=7, l=3
+            (5, 1, 1, 285),                    // d=8, l=258
+            (7, 3, 2, 257),                    // d=16, l=3
+        ] {
+            writer.write_code(litlen_codes[len_sym]);
+            writer.write_code(dist_codes[dist_sym]);
+            if dist_extra_bits > 0 {
+                writer.write_bits(dist_extra_val, dist_extra_bits);
+            }
+        }
+
+        // Subtable literal + 15-bit subtable EOB right at the end of the block
+        // (exercises `decode_entry_slow` when `!include_trailing_blocks`).
+        writer.write_code(litlen_codes[b'!' as usize]);
+        writer.write_code(litlen_codes[super::END_OF_BLOCK]);
+
+        if include_trailing_blocks {
+            // Empty non-final stored block.
+            writer.write_bits(0, 1);
+            writer.write_bits(0, 2);
+            writer.write_bytes(&[0, 0, 0xFF, 0xFF]);
+
+            // Non-empty non-final stored block.
+            writer.write_bits(0, 1);
+            writer.write_bits(0, 2);
+            let stored = b"stored-block!";
+            let len = stored.len() as u16;
+            writer.write_bytes(&len.to_le_bytes());
+            writer.write_bytes(&(!len).to_le_bytes());
+            writer.write_bytes(stored);
+
+            // Non-final fixed-Huffman block: literal 'X', length 3 dist 1, EOB.
+            let mut fixed_lit = [0_u8; 288];
+            fixed_lit[..144].fill(8);
+            fixed_lit[144..256].fill(9);
+            fixed_lit[256..280].fill(7);
+            fixed_lit[280..].fill(8);
+            let fixed_lit_codes = canonical_codes(&fixed_lit);
+            let fixed_dist_codes = canonical_codes(&[5_u8; 32]);
+            writer.write_bits(0, 1);
+            writer.write_bits(1, 2);
+            writer.write_code(fixed_lit_codes[b'X' as usize]);
+            writer.write_code(fixed_lit_codes[257]);
+            writer.write_code(fixed_dist_codes[0]);
+            writer.write_code(fixed_lit_codes[super::END_OF_BLOCK]);
+
+            // Final single-symbol dynamic block (EOB length 1, dist 0 length 1).
+            let mut single_lit = [0_u8; 257];
+            single_lit[super::END_OF_BLOCK] = 1;
+            let single_dist = [1_u8; 1];
+            write_dynamic_header(&mut writer, true, &single_lit, &single_dist);
+            writer.write_bits(0, 1); // EOB code 0 (1 bit)
+        }
+
+        writer.finish()
+    }
+
+    #[test]
+    fn fast_unknown_decoder_matches_reference_across_deep_subtables_and_blocks() {
+        let predecessor = Window::new(
+            (0..WINDOW_SIZE)
+                .map(|index| index.wrapping_mul(31).wrapping_add(7) as u8)
+                .collect(),
+        )
+        .unwrap();
+        let mut tables = super::FastTables::new();
+        let mut marked = Vec::new();
+
+        for include_trailing in [false, true] {
+            for pad_bits in 0_u8..8 {
+                let encoded = build_deep_subtable_stream(pad_bits, include_trailing);
+                let start_bit = usize::from(pad_bits);
+                let stop_bit = encoded.len() * 8;
+
+                let expected = decode_reference_unknown(
+                    &encoded,
+                    start_bit,
+                    stop_bit,
+                    usize::MAX,
+                    WINDOW_SIZE,
+                )
+                .expect("reference decode succeeds");
+                let actual = super::decode_to_estimated_boundary_unknown_reusing(
+                    &encoded,
+                    start_bit,
+                    stop_bit,
+                    usize::MAX,
+                    WINDOW_SIZE,
+                    marked,
+                    &mut tables,
+                )
+                .expect("fast decode succeeds");
+
+                assert_eq!(
+                    actual.end_bit, expected.end_bit,
+                    "trailing={include_trailing} pad={pad_bits}"
+                );
+                assert_eq!(actual.reached_stream_end, expected.reached_stream_end);
+                assert_eq!(actual.backend_continuation, expected.backend_continuation);
+
+                let expected_bytes = expected.output.resolve(&predecessor).unwrap();
+                let (actual_bytes, recycled) = actual
+                    .output
+                    .resolve_parts_reusing(&predecessor, &mut None)
+                    .unwrap();
+                assert_eq!(
+                    actual_bytes.0, expected_bytes,
+                    "trailing={include_trailing} pad={pad_bits}"
+                );
+                assert!(actual_bytes.1.is_empty());
+                assert!(actual_bytes.2.is_empty());
+                marked = recycled;
+            }
+        }
+    }
+
+    #[test]
+    fn fast_unknown_decoder_matches_reference_at_output_limit_edges() {
+        let predecessor = Window::new((0..WINDOW_SIZE).map(|i| (i * 13) as u8).collect()).unwrap();
+        let encoded = build_deep_subtable_stream(3, true);
+        let start_bit = 3;
+        let stop_bit = encoded.len() * 8;
+
+        let full = decode_reference_unknown(&encoded, start_bit, stop_bit, usize::MAX, WINDOW_SIZE)
+            .expect("full decode succeeds");
+        let full_len = full.output.len();
+        assert!(full_len > super::FAST_OUTPUT_SLACK + 258);
+
+        let mut tables = super::FastTables::new();
+        let mut marked = Vec::with_capacity(64);
+        for limit in [
+            0,
+            1,
+            2,
+            super::FAST_OUTPUT_SLACK - 1,
+            super::FAST_OUTPUT_SLACK,
+            super::FAST_OUTPUT_SLACK + 1,
+            full_len - 1,
+            full_len,
+            full_len + 1,
+        ] {
+            let expected =
+                decode_reference_unknown(&encoded, start_bit, stop_bit, limit, WINDOW_SIZE);
+            let actual = super::decode_to_estimated_boundary_unknown_reusing(
+                &encoded,
+                start_bit,
+                stop_bit,
+                limit,
+                WINDOW_SIZE,
+                marked,
+                &mut tables,
+            );
+            match (expected, actual) {
+                (Ok(exp), Ok(act)) => {
+                    assert_eq!(act.end_bit, exp.end_bit, "limit={limit}");
+                    assert_eq!(
+                        act.reached_stream_end, exp.reached_stream_end,
+                        "limit={limit}"
+                    );
+                    let exp_bytes = exp.output.resolve(&predecessor).unwrap();
+                    let (act_parts, recycled) = act
+                        .output
+                        .resolve_parts_reusing(&predecessor, &mut None)
+                        .unwrap();
+                    assert_eq!(act_parts.0, exp_bytes, "limit={limit}");
+                    marked = recycled;
+                }
+                (Err(exp_err), Err((act_err, recycled))) => {
+                    assert_eq!(act_err, exp_err, "limit={limit}");
+                    marked = recycled;
+                }
+                (exp, act) => panic!("mismatch at limit={limit}: exp={exp:?}, act={act:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn fast_unknown_decoder_matches_reference_on_backend_continuation() {
+        let predecessor = Window::new((0..WINDOW_SIZE).map(|i| (i * 29) as u8).collect()).unwrap();
+        let mut writer = BitWriter::new();
+
+        // Non-final fixed block emitting > 32 KiB of marker-free symbols so
+        // both decoders hand off to `backend_continuation`.
+        let mut fixed_lit = [0_u8; 288];
+        fixed_lit[..144].fill(8);
+        fixed_lit[144..256].fill(9);
+        fixed_lit[256..280].fill(7);
+        fixed_lit[280..].fill(8);
+        let fixed_lit_codes = canonical_codes(&fixed_lit);
+        let fixed_dist_codes = canonical_codes(&[5_u8; 32]);
+
+        writer.write_bits(0, 1); // non-final
+        writer.write_bits(1, 2); // fixed
+        for &byte in b"ABCD" {
+            writer.write_code(fixed_lit_codes[usize::from(byte)]);
+        }
+        // 130 * 258 = 33,540 bytes (> 32 KiB) at distance 4.
+        for _ in 0..130 {
+            writer.write_code(fixed_lit_codes[285]);
+            writer.write_code(fixed_dist_codes[3]);
+        }
+        writer.write_code(fixed_lit_codes[super::END_OF_BLOCK]);
+
+        // Final trailing stored block that must not be consumed before handoff.
+        writer.write_bits(1, 1);
+        writer.write_bits(0, 2);
+        writer.write_bytes(&[3, 0, 252, 255, b'e', b'n', b'd']);
+        let encoded = writer.finish();
+
+        let stop_bit = encoded.len() * 8;
+        let expected =
+            decode_reference_unknown(&encoded, 0, stop_bit, usize::MAX, WINDOW_SIZE).unwrap();
+        let mut tables = super::FastTables::new();
+        let actual = super::decode_to_estimated_boundary_unknown_reusing(
+            &encoded,
+            0,
+            stop_bit,
+            usize::MAX,
+            WINDOW_SIZE,
+            Vec::new(),
+            &mut tables,
+        )
+        .unwrap();
+
+        assert!(!actual.reached_stream_end);
+        assert!(actual.backend_continuation.is_some());
+        assert_eq!(actual.end_bit, expected.end_bit);
+        assert_eq!(actual.backend_continuation, expected.backend_continuation);
+        assert_eq!(
+            actual.output.resolve(&predecessor).unwrap(),
+            expected.output.resolve(&predecessor).unwrap()
+        );
     }
 }

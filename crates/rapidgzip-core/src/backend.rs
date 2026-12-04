@@ -3125,7 +3125,11 @@ fn spawn_estimated_worker<'scope, 'env: 'scope, R>(
                     let generation = adaptive_workers.start_work();
                     let result = {
                         let _busy = adaptive_workers.runtime.begin_task();
-                        let marked = symbol_pool.take();
+                        let marked = if tasks[index].exact_start {
+                            Vec::new()
+                        } else {
+                            symbol_pool.take()
+                        };
                         match run_estimated_task(
                             source,
                             &tasks[index],
@@ -3365,6 +3369,7 @@ fn inflate_tail_with_capacity(
 /// `stop_bit`, so history and checksum accounting remain in stream order.
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn bridge_exact_gap<R: ReadAt + ?Sized>(
     source: &R,
     start_bit: usize,
@@ -3373,6 +3378,7 @@ fn bridge_exact_gap<R: ReadAt + ?Sized>(
     maximum_output: usize,
     window_bits: u8,
     compressed: &mut Vec<u8>,
+    inflater_slot: &mut Option<RawInflater>,
 ) -> Result<Option<crate::parallel::deflate::Chunk>, NativeError> {
     let Some(gap_bits) = stop_bit.checked_sub(start_bit) else {
         return Ok(None);
@@ -3406,7 +3412,6 @@ fn bridge_exact_gap<R: ReadAt + ?Sized>(
     let local_stop = stop_bit
         .checked_sub(base_bit)
         .ok_or(NativeError::UnexpectedEof)?;
-    let mut bridge_inflater = None;
     let tail = inflate_tail_with_capacity(
         compressed,
         local_start,
@@ -3416,7 +3421,7 @@ fn bridge_exact_gap<R: ReadAt + ?Sized>(
         true,
         window_bits,
         4 * 1024,
-        &mut bridge_inflater,
+        inflater_slot,
     )?;
     if tail.reached_stream_end || tail.end_bit != local_stop {
         return Ok(None);
@@ -3875,6 +3880,7 @@ fn run_admission_wave<R: ReadAt + ?Sized>(
     let mut exact_bridge_work = Duration::ZERO;
     let mut decode_elapsed = Duration::ZERO;
     let mut bridge_compressed = Vec::new();
+    let mut bridge_inflater = None;
     for (result, task_elapsed) in results {
         let _busy = runtime.begin_pool_task();
         decode_elapsed = decode_elapsed.max(task_elapsed);
@@ -3891,6 +3897,7 @@ fn run_admission_wave<R: ReadAt + ?Sized>(
                 maximum_output,
                 window_bits,
                 &mut bridge_compressed,
+                &mut bridge_inflater,
             ) else {
                 return Ok(None);
             };
@@ -4556,6 +4563,7 @@ where
                             maximum_output,
                             window_bits,
                             &mut bridge_scratch.compressed,
+                            &mut bridge_scratch.inflater,
                         )
                         .ok()
                         .flatten()
@@ -5367,6 +5375,7 @@ mod tests {
         ];
         let predecessor = Window::empty().advanced_by(b"hello");
         let mut compressed = Vec::new();
+        let mut inflater = None;
         let bridge = bridge_exact_gap(
             encoded.as_slice(),
             10 * 8,
@@ -5375,6 +5384,7 @@ mod tests {
             1024,
             15,
             &mut compressed,
+            &mut inflater,
         )
         .unwrap()
         .expect("the empty stored block is a valid short bridge");
@@ -5390,6 +5400,7 @@ mod tests {
         // DEFLATE transmits the three-bit header and seven-bit EOB LSB-first.
         let encoded = [0x02, 0x00];
         let mut compressed = Vec::new();
+        let mut inflater = None;
         let bridge = bridge_exact_gap(
             encoded.as_slice(),
             0,
@@ -5398,6 +5409,7 @@ mod tests {
             1024,
             15,
             &mut compressed,
+            &mut inflater,
         )
         .unwrap()
         .expect("the empty fixed block is a valid short bridge");
@@ -5414,6 +5426,7 @@ mod tests {
         ];
         let predecessor = Window::new(b"history".to_vec()).unwrap();
         let mut compressed = Vec::new();
+        let mut inflater = None;
         let bridge = bridge_exact_gap(
             encoded.as_slice(),
             0,
@@ -5422,6 +5435,7 @@ mod tests {
             1024,
             15,
             &mut compressed,
+            &mut inflater,
         )
         .unwrap()
         .expect("a low-output block is a valid short bridge");
@@ -5436,6 +5450,7 @@ mod tests {
     #[test]
     fn exact_gap_bridge_rejects_unbounded_or_inexact_spans() {
         let mut compressed = Vec::new();
+        let mut inflater = None;
         assert!(
             bridge_exact_gap(
                 &[][..],
@@ -5445,6 +5460,7 @@ mod tests {
                 1024,
                 15,
                 &mut compressed,
+                &mut inflater,
             )
             .unwrap()
             .is_none()
@@ -5460,6 +5476,7 @@ mod tests {
                 1024,
                 15,
                 &mut compressed,
+                &mut inflater,
             )
             .is_err()
         );
