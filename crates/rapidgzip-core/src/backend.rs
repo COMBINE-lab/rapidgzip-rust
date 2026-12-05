@@ -4130,6 +4130,7 @@ where
         ),
     };
     let length_bits = frame_cursor.length().saturating_mul(8);
+    let compressed_payload_bytes = length_bits.saturating_sub(first_deflate_bit).div_ceil(8);
     let spacing_bits = (compressed_chunk_size as u64).saturating_mul(8);
     let nominal_task_count = usize::try_from(
         length_bits
@@ -4146,7 +4147,11 @@ where
         machine_parallelism,
         nominal_task_count,
     );
-    if !should_probe(effective_workers, nominal_task_count) {
+    if !should_probe(
+        effective_workers,
+        nominal_task_count,
+        compressed_payload_bytes,
+    ) {
         runtime.set_path(DecoderPath::Sequential);
         runtime.set_adaptive_target(1);
         return decode_source_sequential(source, config, cancelled, output, runtime, collector);
