@@ -109,6 +109,10 @@ impl MarkerBuffer {
         self.symbols.len()
     }
 
+    pub(crate) fn into_symbols(self) -> Vec<Symbol> {
+        self.symbols
+    }
+
     pub(crate) fn append_resolved_range(
         &self,
         range: std::ops::Range<usize>,
@@ -133,9 +137,26 @@ impl MarkerBuffer {
 
     /// Resolves marker references while retaining the encoded buffer.
     pub(crate) fn resolve_ref(&self, window: &Window) -> Result<Vec<u8>, MarkerError> {
+        self.resolve_ref_with_lut(window, &mut None)
+    }
+
+    /// Resolves marker references using a caller-owned reusable LUT when eligible.
+    pub(crate) fn resolve_ref_with_lut(
+        &self,
+        window: &Window,
+        lut: &mut Option<Box<[u8; u16::MAX as usize + 1]>>,
+    ) -> Result<Vec<u8>, MarkerError> {
         if self.symbols.len() >= 128 * 1024 && window.0.len() == WINDOW_SIZE {
-            let output = resolve_lut(&self.symbols, window);
-            return Ok(output);
+            let lookup = lut.get_or_insert_with(|| {
+                let mut table = vec![0_u8; u16::MAX as usize + 1].into_boxed_slice();
+                for (value, byte) in table[..=u8::MAX as usize].iter_mut().enumerate() {
+                    *byte = value as u8;
+                }
+                table
+                    .try_into()
+                    .expect("lookup table has exact 65536-byte length")
+            });
+            return Ok(resolve_lut_with_table(&self.symbols, window, lookup));
         }
         let mut output = vec![0_u8; self.len()];
         #[cfg(target_arch = "x86_64")]
@@ -170,13 +191,13 @@ impl MarkerBuffer {
 /// marker encodings directly into the full predecessor window. Speculative
 /// chunks are normally several MiB, so amortizing the 64 KiB table setup avoids
 /// a marker/literal branch for every decoded byte.
-fn resolve_lut(symbols: &[Symbol], window: &Window) -> Vec<u8> {
+fn resolve_lut_with_table(
+    symbols: &[Symbol],
+    window: &Window,
+    lookup: &mut [u8; u16::MAX as usize + 1],
+) -> Vec<u8> {
     debug_assert_eq!(window.0.len(), WINDOW_SIZE);
 
-    let mut lookup = [0_u8; u16::MAX as usize + 1];
-    for (value, byte) in lookup[..=u8::MAX as usize].iter_mut().enumerate() {
-        *byte = value as u8;
-    }
     lookup[WINDOW_SIZE..].copy_from_slice(&window.0);
     let mut output = Vec::with_capacity(symbols.len());
     for (target, symbol) in output.spare_capacity_mut().iter_mut().zip(symbols) {
