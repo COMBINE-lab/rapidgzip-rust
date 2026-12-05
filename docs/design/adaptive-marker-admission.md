@@ -33,8 +33,11 @@ two complete waves of estimated grid tasks
 ```
 
 One useful worker selects sequential decoding immediately. The compressed
-source must also expose at least sixteen configured grid cells; shorter inputs
-cannot reliably amortize classification and a second worker-pool startup.
+payload must also be at least 16 MiB (in addition to exposing at least two
+complete waves of estimated grid tasks); smaller inputs cannot reliably amortize
+classification and a second worker-pool startup, while gating on compressed
+bytes rather than a fixed task count keeps medium inputs eligible when callers
+configure larger compressed grid spacing.
 
 The application ceiling is sampled again after the probe. Lowering it during
 admission invalidates a wider speculative sample and selects sequential

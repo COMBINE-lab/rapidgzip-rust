@@ -128,14 +128,37 @@ randomized contents, and every starting-address displacement from zero through
 
 ## Native DEFLATE bit loads
 
-The production bit reader and analyzer refill path perform an unaligned `u64`
-load only after proving that eight bytes remain beginning at the requested
-offset.
+The production bit reader, the speculative `FastBitReader`, and the analyzer
+refill path perform an unaligned `u64` load only after proving that eight bytes
+remain beginning at the requested offset.
 `read_unaligned` removes the alignment requirement; conversion with `to_le`
-gives the RFC 1951 stream bit order on every target. A read requests at most 24
-bits and a peek at most 15, so either fits in the loaded word even at the
-largest seven-bit starting shift. The short end-of-input path is entirely safe
-Rust and retains the authoritative EOF checks.
+gives the RFC 1951 stream bit order on every target. In `FastBitReader`,
+`bitsleft` is maintained in `0..=63` so branchless refill (`bitbuf |= word <<
+bitsleft; bitsleft |= 56`) never shifts out of range and guarantees at least 56
+valid bits, covering any complete literal/length + distance + extra-bits
+sequence (at most 48 bits). The short end-of-input path is entirely safe Rust
+and retains the authoritative EOF checks.
+
+`find_next_structural_candidate` performs two unaligned `u64` loads (covering
+bytes `byte_offset..byte_offset + 16`) only after proving
+`bytes.len().saturating_sub(byte_offset) >= 16`. Both loads are normalized with
+`to_le`, and the trailing bytes within 16 bytes of the slice end fall back to
+safe scalar reads.
+
+## Speculative output word-wide LZ77 copies
+
+In `decode_compressed_block_unknown`, the fast loop writes literal `Symbol`s
+and in-chunk LZ77 matches directly into the `Vec<Symbol>` spare capacity via
+`*mut u16` (`Symbol` is `#[repr(transparent)]` over `u16`). The loop maintains
+`out_pos <= output.capacity().min(output_limit).saturating_sub(258 + 16)`,
+proving that every literal store, max-length (258-symbol) match, and 8-symbol
+(`u128`) or 4-symbol (`u64`) overrun write stays strictly inside the live
+allocation and never exceeds `output_limit`. In `copy_match_fast`, every wide
+copy branch requires `distance >= width`, so each unaligned load reads only
+slots at indices `< out_pos + copied` that are already initialized. Matches
+referencing the predecessor window (`distance > out_pos`), buffer growth, and
+the tail within 274 symbols of `output_limit` sync `output.set_len(out_pos)`
+before leaving the fast loop, and `set_len` exposes only initialized elements.
 
 ## SIMD marker replacement
 

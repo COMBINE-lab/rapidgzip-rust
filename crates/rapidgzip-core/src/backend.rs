@@ -9,15 +9,15 @@ use crate::index::{
 };
 use crate::inflate::RawInflater;
 use crate::line::count_newlines;
-use crate::parallel::Window;
 use crate::parallel::adaptive::AdaptiveWorkers;
 use crate::parallel::admission::{
     WorkSample, effective_parallelism, screen_admits_marker, should_probe,
 };
 use crate::parallel::deflate::{
-    ChunkOutput, Error as NativeError, InitialHistory, ResolvedParts, decode_to_estimated_boundary,
-    find_next_structural_candidate,
+    ChunkOutput, Error as NativeError, FastTables, ResolvedParts,
+    decode_to_estimated_boundary_unknown_reusing, find_next_structural_candidate,
 };
+use crate::parallel::{Symbol, Window};
 use crate::runtime::{DecoderPath, ReusableTaskSlot, RuntimeState};
 use crate::zlib::{self, Adler32};
 use crate::{
@@ -3366,6 +3366,62 @@ fn send_resolve_result(
     }
 }
 
+struct SymbolBufferPool {
+    buffers: Mutex<Vec<Vec<Symbol>>>,
+    max_entries: usize,
+}
+
+impl SymbolBufferPool {
+    const MIN_CAPACITY: usize = 16 * 1024;
+    const MAX_CAPACITY: usize = 8 * 1024 * 1024;
+
+    fn new(max_entries: usize) -> Self {
+        Self {
+            buffers: Mutex::new(Vec::with_capacity(max_entries)),
+            max_entries,
+        }
+    }
+
+    fn take(&self) -> Vec<Symbol> {
+        self.buffers
+            .lock()
+            .expect("symbol buffer pool mutex poisoned")
+            .pop()
+            .unwrap_or_default()
+    }
+
+    fn put(&self, mut buffer: Vec<Symbol>) {
+        let cap = buffer.capacity();
+        if !(Self::MIN_CAPACITY..=Self::MAX_CAPACITY).contains(&cap) {
+            return;
+        }
+        buffer.clear();
+        let mut buffers = self
+            .buffers
+            .lock()
+            .expect("symbol buffer pool mutex poisoned");
+        if buffers.len() < self.max_entries {
+            buffers.push(buffer);
+        }
+    }
+}
+
+struct WorkerScratch {
+    compressed: Vec<u8>,
+    tables: Box<FastTables>,
+    inflater: Option<RawInflater>,
+}
+
+impl WorkerScratch {
+    fn new() -> Self {
+        Self {
+            compressed: Vec::new(),
+            tables: Box::new(FastTables::new()),
+            inflater: None,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_estimated_worker<'scope, 'env: 'scope, R>(
     scope: &'scope thread::Scope<'scope, 'env>,
@@ -3383,13 +3439,15 @@ fn spawn_estimated_worker<'scope, 'env: 'scope, R>(
     available_resolve_tasks: Arc<AtomicUsize>,
     work_signal: Arc<(Mutex<()>, Condvar)>,
     adaptive_workers: Arc<AdaptiveWorkers>,
+    symbol_pool: Arc<SymbolBufferPool>,
     exited_sender: mpsc::Sender<usize>,
 ) where
     R: ReadAt + ?Sized + 'env,
 {
     scope.spawn(move || {
         let _registration = adaptive_workers.runtime.register_worker();
-        let mut compressed = Vec::new();
+        let mut scratch = WorkerScratch::new();
+        let mut resolve_lut = None;
         loop {
             if stopped.load(Ordering::Relaxed) {
                 break;
@@ -3405,7 +3463,12 @@ fn spawn_estimated_worker<'scope, 'env: 'scope, R>(
                     available_resolve_tasks.fetch_sub(1, Ordering::AcqRel);
                     let result = {
                         let _busy = adaptive_workers.runtime.begin_task();
-                        task.output.resolve_parts(&task.predecessor)
+                        task.output
+                            .resolve_parts_reusing(&task.predecessor, &mut resolve_lut)
+                            .map(|(parts, symbols)| {
+                                symbol_pool.put(symbols);
+                                parts
+                            })
                     };
                     send_resolve_result(
                         &resolve_sender,
@@ -3429,13 +3492,25 @@ fn spawn_estimated_worker<'scope, 'env: 'scope, R>(
                     let generation = adaptive_workers.start_work();
                     let result = {
                         let _busy = adaptive_workers.runtime.begin_task();
-                        run_estimated_task(
+                        let marked = if tasks[index].exact_start {
+                            Vec::new()
+                        } else {
+                            symbol_pool.take()
+                        };
+                        match run_estimated_task(
                             source,
                             &tasks[index],
                             maximum_output,
                             window_bits,
-                            &mut compressed,
-                        )
+                            &mut scratch,
+                            marked,
+                        ) {
+                            Ok(chunk) => Ok(chunk),
+                            Err((err, recycled)) => {
+                                symbol_pool.put(recycled);
+                                Err(err)
+                            }
+                        }
                     };
                     let decoded_bytes = result.as_ref().map_or(0, |chunk| chunk.output.len());
                     if adaptive_workers.observe_work(generation, decoded_bytes) {
@@ -3488,6 +3563,7 @@ const MAX_EXACT_GAP_BITS: usize = 64 * 8;
 /// [`inflate_tail`] still requires the decoded end bit to match exactly.
 const EXACT_GAP_LOOKAHEAD_BYTES: u64 = 64;
 
+#[allow(clippy::too_many_arguments)]
 fn inflate_tail(
     bytes: &[u8],
     start_bit: usize,
@@ -3496,6 +3572,7 @@ fn inflate_tail(
     maximum_output: usize,
     exact_stop: bool,
     window_bits: u8,
+    inflater_slot: &mut Option<RawInflater>,
 ) -> Result<BackendTail, NativeError> {
     inflate_tail_with_capacity(
         bytes,
@@ -3506,6 +3583,7 @@ fn inflate_tail(
         exact_stop,
         window_bits,
         2 * 1024 * 1024,
+        inflater_slot,
     )
 }
 
@@ -3519,9 +3597,20 @@ fn inflate_tail_with_capacity(
     exact_stop: bool,
     window_bits: u8,
     initial_output_capacity: usize,
+    inflater_slot: &mut Option<RawInflater>,
 ) -> Result<BackendTail, NativeError> {
-    let mut inflater =
-        RawInflater::new_with_window_bits(window_bits).map_err(|_| NativeError::InvalidSymbol)?;
+    let inflater = match inflater_slot.as_mut() {
+        Some(existing) => {
+            existing
+                .reset_with_window_bits(window_bits, start_bit as u64)
+                .map_err(|_| NativeError::InvalidSymbol)?;
+            existing
+        }
+        None => inflater_slot.insert(
+            RawInflater::new_with_window_bits(window_bits)
+                .map_err(|_| NativeError::InvalidSymbol)?,
+        ),
+    };
     let byte_offset = start_bit / 8;
     let skipped_bits = (start_bit % 8) as u8;
     let mut input_position = byte_offset;
@@ -3647,6 +3736,7 @@ fn inflate_tail_with_capacity(
 /// `stop_bit`, so history and checksum accounting remain in stream order.
 #[cold]
 #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn bridge_exact_gap<R: ReadAt + ?Sized>(
     source: &R,
     start_bit: usize,
@@ -3655,6 +3745,7 @@ fn bridge_exact_gap<R: ReadAt + ?Sized>(
     maximum_output: usize,
     window_bits: u8,
     compressed: &mut Vec<u8>,
+    inflater_slot: &mut Option<RawInflater>,
 ) -> Result<Option<crate::parallel::deflate::Chunk>, NativeError> {
     let Some(gap_bits) = stop_bit.checked_sub(start_bit) else {
         return Ok(None);
@@ -3697,6 +3788,7 @@ fn bridge_exact_gap<R: ReadAt + ?Sized>(
         true,
         window_bits,
         4 * 1024,
+        inflater_slot,
     )?;
     if tail.reached_stream_end || tail.end_bit != local_stop {
         return Ok(None);
@@ -3716,24 +3808,37 @@ fn run_estimated_task<R: ReadAt + ?Sized>(
     task: &EstimatedTask,
     maximum_output: usize,
     window_bits: u8,
-    bytes: &mut Vec<u8>,
-) -> Result<crate::parallel::deflate::Chunk, NativeError> {
+    scratch: &mut WorkerScratch,
+    mut marked: Vec<Symbol>,
+) -> Result<crate::parallel::deflate::Chunk, (NativeError, Vec<Symbol>)> {
     let byte_start = task.search_start_bit / 8;
     let byte_end = task.read_end_bit.div_ceil(8);
-    let length = usize::try_from(byte_end.saturating_sub(byte_start))
-        .map_err(|_| NativeError::UnexpectedEof)?;
-    read_range_reuse(source, byte_start, length, bytes).map_err(|_| NativeError::UnexpectedEof)?;
-    let base_bit = byte_start
-        .checked_mul(8)
-        .ok_or(NativeError::UnexpectedEof)?;
-    let local_search_start = usize::try_from(task.search_start_bit.saturating_sub(base_bit))
-        .map_err(|_| NativeError::UnexpectedEof)?;
-    let local_search_end = usize::try_from(task.search_end_bit.saturating_sub(base_bit))
-        .map_err(|_| NativeError::UnexpectedEof)?;
-    let local_stop = usize::try_from(task.estimated_stop_bit.saturating_sub(base_bit))
-        .map_err(|_| NativeError::UnexpectedEof)?;
+    let length = match usize::try_from(byte_end.saturating_sub(byte_start)) {
+        Ok(length) => length,
+        Err(_) => return Err((NativeError::UnexpectedEof, marked)),
+    };
+    if read_range_reuse(source, byte_start, length, &mut scratch.compressed).is_err() {
+        return Err((NativeError::UnexpectedEof, marked));
+    }
+    let bytes = &scratch.compressed;
+    let Some(base_bit) = byte_start.checked_mul(8) else {
+        return Err((NativeError::UnexpectedEof, marked));
+    };
+    let Ok(base_bit_usize) = usize::try_from(base_bit) else {
+        return Err((NativeError::UnexpectedEof, marked));
+    };
+    let Ok(local_search_start) = usize::try_from(task.search_start_bit.saturating_sub(base_bit))
+    else {
+        return Err((NativeError::UnexpectedEof, marked));
+    };
+    let Ok(local_search_end) = usize::try_from(task.search_end_bit.saturating_sub(base_bit)) else {
+        return Err((NativeError::UnexpectedEof, marked));
+    };
+    let Ok(local_stop) = usize::try_from(task.estimated_stop_bit.saturating_sub(base_bit)) else {
+        return Err((NativeError::UnexpectedEof, marked));
+    };
     if task.exact_start {
-        let tail = inflate_tail(
+        let tail = match inflate_tail(
             bytes,
             local_search_start,
             local_stop,
@@ -3741,14 +3846,20 @@ fn run_estimated_task<R: ReadAt + ?Sized>(
             maximum_output,
             false,
             window_bits,
-        )?;
+            &mut scratch.inflater,
+        ) {
+            Ok(tail) => tail,
+            Err(err) => return Err((err, marked)),
+        };
+        let Ok(start_bit) = usize::try_from(task.search_start_bit) else {
+            return Err((NativeError::UnexpectedEof, marked));
+        };
+        let Some(end_bit) = tail.end_bit.checked_add(base_bit_usize) else {
+            return Err((NativeError::UnexpectedEof, marked));
+        };
         let chunk = crate::parallel::deflate::Chunk {
-            start_bit: usize::try_from(task.search_start_bit)
-                .map_err(|_| NativeError::UnexpectedEof)?,
-            end_bit: tail
-                .end_bit
-                .checked_add(usize::try_from(base_bit).map_err(|_| NativeError::UnexpectedEof)?)
-                .ok_or(NativeError::UnexpectedEof)?,
+            start_bit,
+            end_bit,
             output: crate::parallel::deflate::ChunkOutput::from_clean(tail.output),
             reached_stream_end: tail.reached_stream_end,
             backend_continuation: None,
@@ -3758,44 +3869,53 @@ fn run_estimated_task<R: ReadAt + ?Sized>(
     let mut search_bit = local_search_start;
 
     loop {
-        let local_start = find_next_structural_candidate(bytes, search_bit, local_search_end)
-            .ok_or(NativeError::UnexpectedEof)?;
-        let attempt = (|| {
-            let mut chunk = decode_to_estimated_boundary(
+        let Some(local_start) = find_next_structural_candidate(bytes, search_bit, local_search_end)
+        else {
+            return Err((NativeError::UnexpectedEof, marked));
+        };
+        let mut chunk = match decode_to_estimated_boundary_unknown_reusing(
+            bytes,
+            local_start,
+            local_stop,
+            maximum_output,
+            1_usize << window_bits,
+            marked,
+            &mut scratch.tables,
+        ) {
+            Ok(chunk) => chunk,
+            Err((_, recycled)) => {
+                marked = recycled;
+                search_bit = local_start.saturating_add(1);
+                continue;
+            }
+        };
+        if let Some(window) = chunk.backend_continuation.take() {
+            let remaining = maximum_output.saturating_sub(chunk.output.len());
+            match inflate_tail(
                 bytes,
-                local_start,
+                chunk.end_bit,
                 local_stop,
-                InitialHistory::Unknown,
-                maximum_output,
-                1_usize << window_bits,
-            )?;
-            if let Some(window) = chunk.backend_continuation.take() {
-                let remaining = maximum_output.saturating_sub(chunk.output.len());
-                let tail = inflate_tail(
-                    bytes,
-                    chunk.end_bit,
-                    local_stop,
-                    &window,
-                    remaining,
-                    false,
-                    window_bits,
-                )?;
-                chunk.output.append_clean(tail.output);
-                chunk.end_bit = tail.end_bit;
-                chunk.reached_stream_end = tail.reached_stream_end;
+                &window,
+                remaining,
+                false,
+                window_bits,
+                &mut scratch.inflater,
+            ) {
+                Ok(tail) => {
+                    chunk.output.append_clean(tail.output);
+                    chunk.end_bit = tail.end_bit;
+                    chunk.reached_stream_end = tail.reached_stream_end;
+                }
+                Err(_) => {
+                    marked = Vec::new();
+                    search_bit = local_start.saturating_add(1);
+                    continue;
+                }
             }
-            Ok::<_, NativeError>(chunk)
-        })();
-        match attempt {
-            Ok(mut chunk) => {
-                chunk.start_bit +=
-                    usize::try_from(base_bit).map_err(|_| NativeError::UnexpectedEof)?;
-                chunk.end_bit +=
-                    usize::try_from(base_bit).map_err(|_| NativeError::UnexpectedEof)?;
-                return Ok(chunk);
-            }
-            Err(_) => search_bit = local_start.saturating_add(1),
         }
+        chunk.start_bit += base_bit_usize;
+        chunk.end_bit += base_bit_usize;
+        return Ok(chunk);
     }
 }
 
@@ -4097,15 +4217,17 @@ fn run_admission_wave<R: ReadAt + ?Sized>(
                 workers.push(scope.spawn(move || {
                     let _registration = worker_runtime.register_worker();
                     let _busy = worker_runtime.begin_task();
-                    let mut compressed = Vec::new();
+                    let mut scratch = WorkerScratch::new();
                     let task_started = Instant::now();
                     let result = run_estimated_task(
                         source,
                         task,
                         maximum_output,
                         window_bits,
-                        &mut compressed,
-                    );
+                        &mut scratch,
+                        Vec::new(),
+                    )
+                    .map_err(|(err, _)| err);
                     (result, task_started.elapsed())
                 }));
             }
@@ -4125,6 +4247,7 @@ fn run_admission_wave<R: ReadAt + ?Sized>(
     let mut exact_bridge_work = Duration::ZERO;
     let mut decode_elapsed = Duration::ZERO;
     let mut bridge_compressed = Vec::new();
+    let mut bridge_inflater = None;
     for (result, task_elapsed) in results {
         let _busy = runtime.begin_pool_task();
         decode_elapsed = decode_elapsed.max(task_elapsed);
@@ -4141,6 +4264,7 @@ fn run_admission_wave<R: ReadAt + ?Sized>(
                 maximum_output,
                 window_bits,
                 &mut bridge_compressed,
+                &mut bridge_inflater,
             ) else {
                 return Ok(None);
             };
@@ -4209,7 +4333,7 @@ fn probe_marker_admission<R: ReadAt + ?Sized>(
     }
 
     const EXACT_SCREEN_SAMPLES: usize = 3;
-    let mut compressed = Vec::new();
+    let mut scratch = WorkerScratch::new();
     let (exact_result, first_exact_elapsed) = {
         let _busy = runtime.begin_task();
         let exact_started = Instant::now();
@@ -4218,8 +4342,10 @@ fn probe_marker_admission<R: ReadAt + ?Sized>(
             &screen_tasks[0],
             maximum_output,
             window_bits,
-            &mut compressed,
-        );
+            &mut scratch,
+            Vec::new(),
+        )
+        .map_err(|(err, _)| err);
         (result, exact_started.elapsed())
     };
 
@@ -4250,8 +4376,10 @@ fn probe_marker_admission<R: ReadAt + ?Sized>(
                 &screen_tasks[0],
                 maximum_output,
                 window_bits,
-                &mut compressed,
-            );
+                &mut scratch,
+                Vec::new(),
+            )
+            .map_err(|(err, _)| err);
             (result, started.elapsed())
         };
         *elapsed = repeated_elapsed;
@@ -4369,6 +4497,7 @@ where
         ),
     };
     let length_bits = frame_cursor.length().saturating_mul(8);
+    let compressed_payload_bytes = length_bits.saturating_sub(first_deflate_bit).div_ceil(8);
     let spacing_bits = (compressed_chunk_size as u64).saturating_mul(8);
     let nominal_task_count = usize::try_from(
         length_bits
@@ -4385,7 +4514,11 @@ where
         machine_parallelism,
         nominal_task_count,
     );
-    if !should_probe(effective_workers, nominal_task_count) {
+    if !should_probe(
+        effective_workers,
+        nominal_task_count,
+        compressed_payload_bytes,
+    ) {
         runtime.set_path(DecoderPath::Sequential);
         runtime.set_adaptive_target(1);
         return decode_source_sequential(source, config, cancelled, output, runtime, collector);
@@ -4488,6 +4621,7 @@ where
         .in_flight_chunks
         .max(worker_pool_count)
         .min(tasks.len());
+    let symbol_pool = Arc::new(SymbolBufferPool::new(pipeline_capacity));
     // Publish prospective work before consulting the pool-distributed spawn
     // allowance. Otherwise a newly attached decoder has no runnable grant yet
     // and would seed only one task even when the shared pool is idle.
@@ -4531,7 +4665,7 @@ where
             Format::RawDeflate => MemberAccounting::raw(),
         };
         let mut footer_offset = None;
-        let mut bridge_compressed = Vec::new();
+        let mut bridge_scratch = WorkerScratch::new();
 
         'decode: loop {
             while let Ok(worker_index) = exited_receiver.try_recv() {
@@ -4563,6 +4697,7 @@ where
                     Arc::clone(&available_resolve_tasks),
                     Arc::clone(&work_signal),
                     Arc::clone(&adaptive_workers),
+                    Arc::clone(&symbol_pool),
                     exited_sender.clone(),
                 );
                 *is_live = true;
@@ -4715,8 +4850,10 @@ where
                         &bridge,
                         maximum_output,
                         window_bits,
-                        &mut bridge_compressed,
+                        &mut bridge_scratch,
+                        Vec::new(),
                     )
+                    .map_err(|(err, _)| err)
                 };
                 match bridge_result {
                     Ok(chunk) if chunk.start_bit as u64 == current_bit => {
@@ -4797,7 +4934,8 @@ where
                             &window,
                             maximum_output,
                             window_bits,
-                            &mut bridge_compressed,
+                            &mut bridge_scratch.compressed,
+                            &mut bridge_scratch.inflater,
                         )
                         .ok()
                         .flatten()
@@ -5624,6 +5762,7 @@ mod tests {
             b'l', b'd',
         ];
         let first_block_end = 10 * 8;
+        let mut inflater = None;
         let tail = inflate_tail(
             &encoded,
             0,
@@ -5632,6 +5771,7 @@ mod tests {
             1024,
             true,
             15,
+            &mut inflater,
         )
         .unwrap();
         assert_eq!(tail.output, b"hello");
@@ -5643,7 +5783,18 @@ mod tests {
     fn zlib_rs_tail_recognizes_final_z_block_boundary() {
         // Empty final fixed-Huffman block. Z_BLOCK reaches its end-of-block
         // before a subsequent inflate call would report Z_STREAM_END.
-        let tail = inflate_tail(&[0x03, 0x00], 0, 1, &Window::empty(), 1024, false, 15).unwrap();
+        let mut inflater = None;
+        let tail = inflate_tail(
+            &[0x03, 0x00],
+            0,
+            1,
+            &Window::empty(),
+            1024,
+            false,
+            15,
+            &mut inflater,
+        )
+        .unwrap();
         assert!(tail.output.is_empty());
         assert_eq!(tail.end_bit, 16);
         assert!(tail.reached_stream_end);
@@ -5658,6 +5809,7 @@ mod tests {
         ];
         let predecessor = Window::empty().advanced_by(b"hello");
         let mut compressed = Vec::new();
+        let mut inflater = None;
         let bridge = bridge_exact_gap(
             encoded.as_slice(),
             10 * 8,
@@ -5666,6 +5818,7 @@ mod tests {
             1024,
             15,
             &mut compressed,
+            &mut inflater,
         )
         .unwrap()
         .expect("the empty stored block is a valid short bridge");
@@ -5681,6 +5834,7 @@ mod tests {
         // DEFLATE transmits the three-bit header and seven-bit EOB LSB-first.
         let encoded = [0x02, 0x00];
         let mut compressed = Vec::new();
+        let mut inflater = None;
         let bridge = bridge_exact_gap(
             encoded.as_slice(),
             0,
@@ -5689,6 +5843,7 @@ mod tests {
             1024,
             15,
             &mut compressed,
+            &mut inflater,
         )
         .unwrap()
         .expect("the empty fixed block is a valid short bridge");
@@ -5705,6 +5860,7 @@ mod tests {
         ];
         let predecessor = Window::new(b"history".to_vec()).unwrap();
         let mut compressed = Vec::new();
+        let mut inflater = None;
         let bridge = bridge_exact_gap(
             encoded.as_slice(),
             0,
@@ -5713,6 +5869,7 @@ mod tests {
             1024,
             15,
             &mut compressed,
+            &mut inflater,
         )
         .unwrap()
         .expect("a low-output block is a valid short bridge");
@@ -5727,6 +5884,7 @@ mod tests {
     #[test]
     fn exact_gap_bridge_rejects_unbounded_or_inexact_spans() {
         let mut compressed = Vec::new();
+        let mut inflater = None;
         assert!(
             bridge_exact_gap(
                 &[][..],
@@ -5736,6 +5894,7 @@ mod tests {
                 1024,
                 15,
                 &mut compressed,
+                &mut inflater,
             )
             .unwrap()
             .is_none()
@@ -5751,6 +5910,7 @@ mod tests {
                 1024,
                 15,
                 &mut compressed,
+                &mut inflater,
             )
             .is_err()
         );
