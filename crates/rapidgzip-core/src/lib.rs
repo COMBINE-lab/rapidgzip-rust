@@ -195,6 +195,16 @@
 //! index total receive exact line metadata. [`IndexedReader::seek_to_line`]
 //! then seeks to a zero-based line without scanning from the source origin.
 //! Counting is disabled by default.
+//!
+//! # Optional `sirocco` inflate backend
+//!
+//! `zlib-rs` is the default inflate backend (MSRV Rust 1.88). Enabling the
+//! opt-in `sirocco` Cargo feature (requires Rust 1.89+) uses the pure-Rust
+//! `sirocco` decoder on unseeded inflate paths: sequential decoding without
+//! index collection (gzip, raw DEFLATE, and 15-bit zlib), parallel BGZF
+//! workers, and parallel dense independent-member workers. `libz-rs-sys`
+//! remains in place for seeded tails, indexed decoding, `< 15`-bit zlib
+//! windows, marker-admission `Z_BLOCK` probing, and CRC32/Adler-32 checksums.
 #![deny(unsafe_op_in_unsafe_fn)]
 #![deny(missing_docs)]
 

@@ -97,6 +97,9 @@ though the state is movable:
   returning an error, or otherwise yielding control;
 - zlib-rs's private allocations remain at stable heap addresses when the Rust
   wrapper moves, and its RAII wrapper still invokes `inflateEnd` exactly once;
+- when the optional `sirocco` feature is enabled, the additional `SiroccoStream`
+  state is pure Rust and is statically asserted `Send` at compile time so the
+  manual `unsafe impl Send` cannot mask a non-`Send` field;
 - `C: Send` separately proves that the externally supplied input state can move.
 
 This implementation is required to preserve `DecoderReader: Read + Send` when
