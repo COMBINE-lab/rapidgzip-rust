@@ -42,7 +42,24 @@ cargo add rapidgzip-core
 ```
 
 The package name contains a hyphen and its Rust crate name is
-`rapidgzip_core`. Rust 1.87 or newer is required.
+`rapidgzip_core`. Rust 1.88 or newer is required for default builds.
+
+### Optional `sirocco` inflate backend
+
+`zlib-rs` remains the default inflate backend. To opt into the pure-Rust
+`sirocco` inflate backend for unseeded inflate paths (sequential gzip, raw
+DEFLATE, and 15-bit zlib decoding without index collection; parallel BGZF; and
+parallel dense independent members), enable the `sirocco` Cargo feature:
+
+```console
+cargo add rapidgzip-core --features sirocco
+```
+
+For the CLI binary, build or install with `--features sirocco`. `libz-rs-sys`
+remains in use for seeded tails (`inflatePrime` / `inflateSetDictionary`),
+indexed decoding (`Z_BLOCK`), `< 15`-bit zlib windows, and CRC32/Adler-32
+verification. Enabling `sirocco` requires Rust 1.89 or newer, and note that
+marker admission's exact-prefix screen still times `zlib-rs` (`Z_BLOCK`).
 
 ### Container formats
 

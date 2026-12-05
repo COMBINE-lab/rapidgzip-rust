@@ -17,10 +17,12 @@ bon.workspace = true
 crossbeam-deque.workspace = true
 cpu-time = { workspace = true, optional = true }
 libz-rs-sys.workspace = true
+sirocco = { workspace = true, optional = true }
 
 [features]
 cpu-accounting = ["dep:cpu-time"]
 busy-time-accounting = []
+sirocco = ["dep:sirocco"]
 
 [dev-dependencies]
 libz-rs-sys.workspace = true

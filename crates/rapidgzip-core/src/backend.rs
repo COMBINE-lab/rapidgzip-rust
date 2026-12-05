@@ -41,6 +41,11 @@ pub(crate) trait Output {
         self.emit(chunk)?;
         Ok(Vec::new())
     }
+
+    #[cfg(feature = "sirocco")]
+    fn emit_slice(&mut self, bytes: &[u8]) -> Result<(), DecodeError> {
+        self.emit(bytes.to_vec())
+    }
 }
 
 /// Decode-local state for optional newline counting.
@@ -121,6 +126,12 @@ impl<O: Output> Output for LineCountingOutput<'_, O> {
         self.counter.note_output(&chunk, self.collector);
         self.inner.emit_reusable(chunk)
     }
+
+    #[cfg(feature = "sirocco")]
+    fn emit_slice(&mut self, bytes: &[u8]) -> Result<(), DecodeError> {
+        self.counter.note_output(bytes, self.collector);
+        self.inner.emit_slice(bytes)
+    }
 }
 
 pub(crate) struct DirectOutput<'a, W> {
@@ -146,6 +157,11 @@ impl<W: Write> Output for DirectOutput<'_, W> {
             .map_err(DecodeError::output_io)?;
         chunk.clear();
         Ok(chunk)
+    }
+
+    #[cfg(feature = "sirocco")]
+    fn emit_slice(&mut self, bytes: &[u8]) -> Result<(), DecodeError> {
+        self.writer.write_all(bytes).map_err(DecodeError::output_io)
     }
 }
 
@@ -973,9 +989,70 @@ impl StreamChecksum {
     }
 }
 
+#[cfg(feature = "sirocco")]
+fn sirocco_error_kind(error: sirocco::inflate::Error) -> DeflateErrorKind {
+    match error {
+        sirocco::inflate::Error::Truncated => DeflateErrorKind::Truncated,
+        _ => DeflateErrorKind::InvalidData,
+    }
+}
+
+#[cfg(feature = "sirocco")]
+struct SiroccoStream {
+    decoder: Box<sirocco::inflate::Decoder>,
+    buf: Vec<u8>,
+    full: bool,
+}
+
+#[cfg(feature = "sirocco")]
+impl SiroccoStream {
+    const MAX_STEP: usize = 256 * 1024;
+
+    fn new(chunk_size: usize) -> Self {
+        let step = chunk_size.clamp(1, Self::MAX_STEP);
+        let len = WINDOW_SIZE
+            .saturating_add(step)
+            .max(sirocco::inflate::MIN_BUFFER_LEN);
+        Self {
+            decoder: Box::new(sirocco::inflate::Decoder::new(sirocco::Format::Deflate)),
+            buf: vec![0_u8; len],
+            full: false,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+        self.full = false;
+    }
+}
+
+enum SequentialInflater {
+    Zlib(RawInflater),
+    #[cfg(feature = "sirocco")]
+    Sirocco(SiroccoStream),
+}
+
+impl SequentialInflater {
+    fn as_zlib_mut(&mut self) -> &mut RawInflater {
+        match self {
+            Self::Zlib(inflater) => inflater,
+            #[cfg(feature = "sirocco")]
+            Self::Sirocco(_) => unreachable!("expected zlib inflater"),
+        }
+    }
+
+    fn as_zlib(&self) -> &RawInflater {
+        match self {
+            Self::Zlib(inflater) => inflater,
+            #[cfg(feature = "sirocco")]
+            Self::Sirocco(_) => unreachable!("expected zlib inflater"),
+        }
+    }
+}
+
 struct SequentialStream {
     deflate_start: u64,
-    inflater: RawInflater,
+    inflater: SequentialInflater,
     checksum: StreamChecksum,
     output_size: u32,
     index_history: Option<Vec<u8>>,
@@ -1027,7 +1104,15 @@ pub(crate) struct SequentialDecoder<C> {
     collector: Option<Arc<IndexCollector>>,
     format: Option<Format>,
     state: SequentialState,
+    #[cfg(feature = "sirocco")]
+    sirocco_scratch: Option<SiroccoStream>,
 }
+
+#[cfg(feature = "sirocco")]
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<SiroccoStream>();
+};
 
 // SAFETY:
 // - `SequentialDecoder` exclusively owns its inflater and cursor, and every
@@ -1035,6 +1120,8 @@ pub(crate) struct SequentialDecoder<C> {
 // - zlib-rs inflate state is not attached to the initializing thread.
 // - this state machine clears borrowed `next_in` and `next_out` pointers after
 //   every inflate call, before it can yield or be moved between threads.
+// - when `sirocco` is enabled, `SiroccoStream` is statically asserted `Send`
+//   above so this manual impl cannot mask a non-`Send` field.
 // - `C: Send` proves the only remaining externally supplied state can move.
 unsafe impl<C: Send> Send for SequentialDecoder<C> {}
 
@@ -1061,7 +1148,24 @@ impl<C: InputCursor> SequentialDecoder<C> {
             collector: collector.cloned(),
             format: None,
             state: SequentialState::Resolve,
+            #[cfg(feature = "sirocco")]
+            sirocco_scratch: None,
         }
+    }
+
+    fn take_inflater(&mut self, window_bits: u8) -> Result<SequentialInflater, DecodeError> {
+        #[cfg(feature = "sirocco")]
+        if self.collector.is_none() && window_bits == 15 {
+            let mut stream = self
+                .sirocco_scratch
+                .take()
+                .unwrap_or_else(|| SiroccoStream::new(self.config.decoded_chunk_size));
+            stream.reset();
+            return Ok(SequentialInflater::Sirocco(stream));
+        }
+        Ok(SequentialInflater::Zlib(RawInflater::new_with_window_bits(
+            window_bits,
+        )?))
     }
 
     fn finish_report(&mut self, format: Format) -> Result<DecodeReport, DecodeError> {
@@ -1077,6 +1181,405 @@ impl<C: InputCursor> SequentialDecoder<C> {
         };
         self.state = SequentialState::Finished(report);
         Ok(report)
+    }
+
+    fn step_zlib_inflating(
+        &mut self,
+        mut stream: SequentialStream,
+        decoded: &mut Vec<u8>,
+    ) -> Result<(), DecodeError> {
+        let inflater = stream.inflater.as_zlib_mut();
+        let (input_pointer, input_length) = {
+            let input = self.cursor.available()?;
+            if input.is_empty() {
+                return Err(DecodeError::InvalidDeflate {
+                    bit_offset: self.cursor.position().saturating_mul(8),
+                    reason: DeflateErrorKind::Truncated,
+                });
+            }
+            (input.as_ptr(), input.len().min(u32::MAX as usize))
+        };
+        if decoded.capacity() < self.config.decoded_chunk_size {
+            decoded.reserve_exact(self.config.decoded_chunk_size - decoded.capacity());
+        }
+
+        inflater.stream.next_in = input_pointer;
+        inflater.stream.avail_in = input_length as u32;
+        inflater.stream.next_out = decoded.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+        inflater.stream.avail_out = decoded.capacity() as u32;
+        let input_before = inflater.stream.avail_in;
+        let output_before = inflater.stream.avail_out;
+
+        // SAFETY:
+        // - `inflater.stream` is initialized and uniquely borrowed.
+        // - `next_in/avail_in` describe the cursor's stable current window.
+        // - `next_out/avail_out` describe the uniquely owned spare
+        //   capacity of `decoded`; the returned count is checked below.
+        let status = unsafe {
+            z::inflate(
+                &mut inflater.stream,
+                if self.collector.is_some() {
+                    z::Z_BLOCK
+                } else {
+                    z::Z_NO_FLUSH
+                },
+            )
+        };
+
+        let consumed =
+            usize::try_from(input_before - inflater.stream.avail_in).expect("zlib uInt fits usize");
+        let produced = usize::try_from(output_before - inflater.stream.avail_out)
+            .expect("zlib uInt fits usize");
+        let data_type = inflater.stream.data_type;
+        // Do not retain borrowed pointers while the resumable
+        // inflater is idle or moved to another thread.
+        inflater.stream.next_in = std::ptr::null();
+        inflater.stream.avail_in = 0;
+        inflater.stream.next_out = std::ptr::null_mut();
+        inflater.stream.avail_out = 0;
+        self.cursor.advance(consumed);
+        // SAFETY: zlib can reduce `avail_out` only after initializing
+        // those bytes, so exactly the first `produced` bytes are live.
+        unsafe { decoded.set_len(produced) };
+
+        if !decoded.is_empty() {
+            self.total_output = self
+                .config
+                .checked_output_total(self.total_output, decoded.len())?;
+            stream.output_size = stream.output_size.wrapping_add(decoded.len() as u32);
+            stream.checksum.update(decoded);
+            if let Some(history) = stream.index_history.as_mut() {
+                update_index_history(history, decoded);
+            }
+        }
+
+        if status != z::Z_STREAM_END
+            && data_type & 0x80 != 0
+            && data_type & 0x40 == 0
+            && let (Some(collector), Some(history)) =
+                (&self.collector, stream.index_history.as_ref())
+            && history.len() == WINDOW_SIZE
+        {
+            let unused_bits = u64::try_from(data_type & 0x3f)
+                .expect("the low six data_type bits are non-negative");
+            let boundary = self
+                .cursor
+                .position()
+                .saturating_mul(8)
+                .saturating_sub(unused_bits);
+            collector.offer(
+                Checkpoint {
+                    compressed_offset_in_bits: boundary,
+                    uncompressed_offset_in_bytes: self.total_output,
+                    kind: CheckpointKind::DeflateBlock,
+                    line_offset: None,
+                },
+                history,
+            );
+        }
+
+        let reached_stream_end =
+            status == z::Z_STREAM_END || (self.collector.is_some() && data_type & 0xc0 == 0xc0);
+        let transition = match status {
+            _ if reached_stream_end => Ok(SequentialState::FinishStream {
+                checksum: stream.checksum,
+                output_size: stream.output_size,
+            }),
+            z::Z_OK => {
+                if consumed == 0 && produced == 0 {
+                    Err(DecodeError::InvalidDeflate {
+                        bit_offset: self.cursor.position().saturating_mul(8),
+                        reason: DeflateErrorKind::Stalled,
+                    })
+                } else {
+                    Ok(SequentialState::Inflating(stream))
+                }
+            }
+            z::Z_BUF_ERROR if consumed > 0 || produced > 0 => {
+                Ok(SequentialState::Inflating(stream))
+            }
+            z::Z_BUF_ERROR => Err(DecodeError::InvalidDeflate {
+                bit_offset: self.cursor.position().saturating_mul(8),
+                reason: DeflateErrorKind::Truncated,
+            }),
+            z::Z_NEED_DICT => Err(DecodeError::InvalidDeflate {
+                bit_offset: stream.deflate_start.saturating_mul(8),
+                reason: DeflateErrorKind::UnexpectedDictionary,
+            }),
+            z::Z_DATA_ERROR => {
+                let _diagnostic = stream.inflater.as_zlib().message();
+                Err(DecodeError::InvalidDeflate {
+                    bit_offset: self.cursor.position().saturating_mul(8),
+                    reason: DeflateErrorKind::InvalidData,
+                })
+            }
+            other => Err(DecodeError::InvalidDeflate {
+                bit_offset: self.cursor.position().saturating_mul(8),
+                reason: DeflateErrorKind::BackendStatus(other),
+            }),
+        };
+
+        match transition {
+            Ok(next) => self.state = next,
+            Err(error) if !decoded.is_empty() => {
+                self.state = SequentialState::Failed(error);
+            }
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "sirocco")]
+    fn step_sirocco_inflating(
+        &mut self,
+        mut stream: SequentialStream,
+        mut on_output: impl FnMut(&[u8]) -> Result<(), DecodeError>,
+    ) -> Result<bool, DecodeError> {
+        let SequentialInflater::Sirocco(mut sirocco) = stream.inflater else {
+            unreachable!("step_sirocco_inflating called with non-sirocco inflater");
+        };
+        if sirocco.full {
+            sirocco.decoder.make_room(&mut sirocco.buf);
+            sirocco.full = false;
+        }
+        let input = self.cursor.available()?;
+        let end_of_input = input.is_empty();
+        let progress = sirocco
+            .decoder
+            .decompress(input, &mut sirocco.buf, end_of_input)
+            .map_err(|error| DecodeError::InvalidDeflate {
+                bit_offset: self.cursor.position().saturating_mul(8),
+                reason: sirocco_error_kind(error),
+            })?;
+        let consumed = progress.consumed;
+        let done = progress.done;
+        let full = progress.full;
+        let produced = progress.output.len();
+        self.cursor.advance(consumed);
+
+        if produced != 0 {
+            self.total_output = self
+                .config
+                .checked_output_total(self.total_output, produced)?;
+            stream.output_size = stream.output_size.wrapping_add(produced as u32);
+            stream.checksum.update(progress.output);
+            on_output(progress.output)?;
+        }
+
+        sirocco.full = full;
+        if done {
+            self.sirocco_scratch = Some(sirocco);
+            self.state = SequentialState::FinishStream {
+                checksum: stream.checksum,
+                output_size: stream.output_size,
+            };
+        } else if consumed == 0 && produced == 0 && !full {
+            return Err(DecodeError::InvalidDeflate {
+                bit_offset: self.cursor.position().saturating_mul(8),
+                reason: if end_of_input {
+                    DeflateErrorKind::Truncated
+                } else {
+                    DeflateErrorKind::Stalled
+                },
+            });
+        } else {
+            stream.inflater = SequentialInflater::Sirocco(sirocco);
+            self.state = SequentialState::Inflating(stream);
+        }
+        Ok(produced != 0)
+    }
+
+    fn step_non_inflating(
+        &mut self,
+        state: SequentialState,
+    ) -> Result<Option<DecodeReport>, DecodeError> {
+        match state {
+            SequentialState::Resolve => {
+                let format = resolve_cursor_format(&mut self.cursor, self.config.format)?;
+                self.format = Some(format);
+                if let Some(collector) = &self.collector {
+                    collector.set_kind(match format {
+                        Format::Gzip => IndexKind::Gzip,
+                        Format::Zlib => IndexKind::Zlib,
+                        Format::RawDeflate => IndexKind::RawDeflate,
+                    });
+                }
+                self.state = match format {
+                    Format::Gzip => SequentialState::GzipHeader,
+                    Format::Zlib => SequentialState::ZlibHeader,
+                    Format::RawDeflate => SequentialState::RawDeflateStart,
+                };
+            }
+            SequentialState::GzipHeader => {
+                if self.cursor.is_at_end()? {
+                    if self.member_count == 0 {
+                        return Err(DecodeError::InvalidGzip {
+                            offset: 0,
+                            reason: GzipErrorKind::BadMagic,
+                        });
+                    }
+                    return Ok(Some(self.finish_report(Format::Gzip)?));
+                }
+
+                let header = parse_member_header(&mut self.cursor, self.member_count == 0)?;
+                debug_assert!(header.start <= header.deflate_start);
+                debug_assert_eq!(header.deflate_start, self.cursor.position());
+                let _observed_bgzf_size = header.bgzf_block_size;
+                if let Some(collector) = &self.collector {
+                    collector.offer(
+                        Checkpoint {
+                            compressed_offset_in_bits: header.deflate_start.saturating_mul(8),
+                            uncompressed_offset_in_bytes: self.total_output,
+                            kind: CheckpointKind::GzipMemberDeflate {
+                                header_offset_in_bytes: header.start,
+                            },
+                            line_offset: None,
+                        },
+                        &[],
+                    );
+                }
+                let inflater = self.take_inflater(15)?;
+                self.state = SequentialState::Inflating(SequentialStream {
+                    deflate_start: header.deflate_start,
+                    inflater,
+                    checksum: StreamChecksum::Crc32(Crc32::new()),
+                    output_size: 0,
+                    index_history: self.collector.as_ref().map(|_| Vec::new()),
+                });
+            }
+            SequentialState::ZlibHeader => {
+                let header_offset = self.cursor.position();
+                let (_, window_bits) = read_zlib_header(&mut self.cursor)?;
+                if let Some(collector) = &self.collector {
+                    collector.offer(
+                        Checkpoint {
+                            compressed_offset_in_bits: header_offset.saturating_mul(8),
+                            uncompressed_offset_in_bytes: self.total_output,
+                            kind: CheckpointKind::ZlibHeader,
+                            line_offset: None,
+                        },
+                        &[],
+                    );
+                }
+                let deflate_start = self.cursor.position();
+                let inflater = self.take_inflater(window_bits)?;
+                self.state = SequentialState::Inflating(SequentialStream {
+                    deflate_start,
+                    inflater,
+                    checksum: StreamChecksum::Adler32(Adler32::new()),
+                    output_size: 0,
+                    index_history: self.collector.as_ref().map(|_| Vec::new()),
+                });
+            }
+            SequentialState::RawDeflateStart => {
+                let deflate_start = self.cursor.position();
+                if let Some(collector) = &self.collector {
+                    collector.offer(
+                        Checkpoint {
+                            compressed_offset_in_bits: deflate_start.saturating_mul(8),
+                            uncompressed_offset_in_bytes: self.total_output,
+                            kind: CheckpointKind::RawDeflateStart,
+                            line_offset: None,
+                        },
+                        &[],
+                    );
+                }
+                let inflater = self.take_inflater(15)?;
+                self.state = SequentialState::Inflating(SequentialStream {
+                    deflate_start,
+                    inflater,
+                    checksum: StreamChecksum::None,
+                    output_size: 0,
+                    index_history: self.collector.as_ref().map(|_| Vec::new()),
+                });
+            }
+            SequentialState::FinishStream {
+                checksum,
+                output_size,
+            } => match (
+                self.format.expect("format resolved before inflation"),
+                checksum,
+            ) {
+                (Format::Gzip, StreamChecksum::Crc32(crc)) => {
+                    let footer_offset = self.cursor.position();
+                    let footer = self.cursor.read_exact::<8>(footer_offset)?;
+                    let expected_crc =
+                        u32::from_le_bytes(footer[0..4].try_into().expect("four bytes"));
+                    let expected_size =
+                        u32::from_le_bytes(footer[4..8].try_into().expect("four bytes"));
+                    let actual_crc = crc.finish();
+                    if expected_crc != actual_crc {
+                        return Err(DecodeError::ChecksumMismatch {
+                            member: self.member_count,
+                            expected: expected_crc,
+                            actual: actual_crc,
+                        });
+                    }
+                    if expected_size != output_size {
+                        return Err(DecodeError::SizeMismatch {
+                            member: self.member_count,
+                            expected: expected_size,
+                            actual_mod32: output_size,
+                        });
+                    }
+                    self.member_count += 1;
+                    self.runtime.set_member_count(self.member_count);
+                    self.state = SequentialState::GzipHeader;
+                }
+                (Format::Zlib, StreamChecksum::Adler32(checksum)) => {
+                    let trailer_offset = self.cursor.position();
+                    let mut trailer = [0_u8; 4];
+                    for byte in &mut trailer {
+                        let Some(&value) = self.cursor.available()?.first() else {
+                            return Err(DecodeError::InvalidZlib {
+                                offset: trailer_offset,
+                                reason: ZlibErrorKind::Truncated,
+                            });
+                        };
+                        self.cursor.advance(1);
+                        *byte = value;
+                    }
+                    let expected = u32::from_be_bytes(trailer);
+                    let actual = checksum.finish();
+                    if expected != actual {
+                        return Err(DecodeError::InvalidZlib {
+                            offset: trailer_offset,
+                            reason: ZlibErrorKind::ChecksumMismatch { expected, actual },
+                        });
+                    }
+                    if !self.cursor.is_at_end()? {
+                        return Err(DecodeError::InvalidZlib {
+                            offset: self.cursor.position(),
+                            reason: ZlibErrorKind::TrailingGarbage,
+                        });
+                    }
+                    self.member_count = 1;
+                    self.runtime.set_member_count(1);
+                    return Ok(Some(self.finish_report(Format::Zlib)?));
+                }
+                (Format::RawDeflate, StreamChecksum::None) => {
+                    if !self.cursor.is_at_end()? {
+                        return Err(DecodeError::InvalidDeflate {
+                            bit_offset: self.cursor.position().saturating_mul(8),
+                            reason: DeflateErrorKind::TrailingGarbage,
+                        });
+                    }
+                    self.member_count = 1;
+                    self.runtime.set_member_count(1);
+                    return Ok(Some(self.finish_report(Format::RawDeflate)?));
+                }
+                _ => unreachable!("checksum policy matches the selected format"),
+            },
+            SequentialState::Failed(error) => return Err(error),
+            SequentialState::Finished(report) => {
+                self.state = SequentialState::Finished(report);
+                return Ok(Some(report));
+            }
+            SequentialState::Inflating(_) => {
+                unreachable!("step_non_inflating does not handle Inflating");
+            }
+        }
+        Ok(None)
     }
 
     /// Advances until one decoded chunk or the verified terminal report exists.
@@ -1096,330 +1599,75 @@ impl<C: InputCursor> SequentialDecoder<C> {
 
             let state = std::mem::replace(&mut self.state, SequentialState::Resolve);
             match state {
-                SequentialState::Resolve => {
-                    let format = resolve_cursor_format(&mut self.cursor, self.config.format)?;
-                    self.format = Some(format);
-                    if let Some(collector) = &self.collector {
-                        collector.set_kind(match format {
-                            Format::Gzip => IndexKind::Gzip,
-                            Format::Zlib => IndexKind::Zlib,
-                            Format::RawDeflate => IndexKind::RawDeflate,
-                        });
-                    }
-                    self.state = match format {
-                        Format::Gzip => SequentialState::GzipHeader,
-                        Format::Zlib => SequentialState::ZlibHeader,
-                        Format::RawDeflate => SequentialState::RawDeflateStart,
-                    };
-                }
-                SequentialState::GzipHeader => {
-                    if self.cursor.is_at_end()? {
-                        if self.member_count == 0 {
-                            return Err(DecodeError::InvalidGzip {
-                                offset: 0,
-                                reason: GzipErrorKind::BadMagic,
-                            });
-                        }
-                        let report = self.finish_report(Format::Gzip)?;
-                        return Ok(SequentialItem::Finished(report));
-                    }
-
-                    let header = parse_member_header(&mut self.cursor, self.member_count == 0)?;
-                    debug_assert!(header.start <= header.deflate_start);
-                    debug_assert_eq!(header.deflate_start, self.cursor.position());
-                    let _observed_bgzf_size = header.bgzf_block_size;
-                    if let Some(collector) = &self.collector {
-                        collector.offer(
-                            Checkpoint {
-                                compressed_offset_in_bits: header.deflate_start.saturating_mul(8),
-                                uncompressed_offset_in_bytes: self.total_output,
-                                kind: CheckpointKind::GzipMemberDeflate {
-                                    header_offset_in_bytes: header.start,
-                                },
-                                line_offset: None,
-                            },
-                            &[],
-                        );
-                    }
-                    self.state = SequentialState::Inflating(SequentialStream {
-                        deflate_start: header.deflate_start,
-                        inflater: RawInflater::new()?,
-                        checksum: StreamChecksum::Crc32(Crc32::new()),
-                        output_size: 0,
-                        index_history: self.collector.as_ref().map(|_| Vec::new()),
-                    });
-                }
-                SequentialState::ZlibHeader => {
-                    let header_offset = self.cursor.position();
-                    let (_, window_bits) = read_zlib_header(&mut self.cursor)?;
-                    if let Some(collector) = &self.collector {
-                        collector.offer(
-                            Checkpoint {
-                                compressed_offset_in_bits: header_offset.saturating_mul(8),
-                                uncompressed_offset_in_bytes: self.total_output,
-                                kind: CheckpointKind::ZlibHeader,
-                                line_offset: None,
-                            },
-                            &[],
-                        );
-                    }
-                    let deflate_start = self.cursor.position();
-                    self.state = SequentialState::Inflating(SequentialStream {
-                        deflate_start,
-                        inflater: RawInflater::new_with_window_bits(window_bits)?,
-                        checksum: StreamChecksum::Adler32(Adler32::new()),
-                        output_size: 0,
-                        index_history: self.collector.as_ref().map(|_| Vec::new()),
-                    });
-                }
-                SequentialState::RawDeflateStart => {
-                    let deflate_start = self.cursor.position();
-                    if let Some(collector) = &self.collector {
-                        collector.offer(
-                            Checkpoint {
-                                compressed_offset_in_bits: deflate_start.saturating_mul(8),
-                                uncompressed_offset_in_bytes: self.total_output,
-                                kind: CheckpointKind::RawDeflateStart,
-                                line_offset: None,
-                            },
-                            &[],
-                        );
-                    }
-                    self.state = SequentialState::Inflating(SequentialStream {
-                        deflate_start,
-                        inflater: RawInflater::new()?,
-                        checksum: StreamChecksum::None,
-                        output_size: 0,
-                        index_history: self.collector.as_ref().map(|_| Vec::new()),
-                    });
-                }
-                SequentialState::Inflating(mut stream) => {
-                    let (input_pointer, input_length) = {
-                        let input = self.cursor.available()?;
-                        if input.is_empty() {
-                            return Err(DecodeError::InvalidDeflate {
-                                bit_offset: self.cursor.position().saturating_mul(8),
-                                reason: DeflateErrorKind::Truncated,
-                            });
-                        }
-                        (input.as_ptr(), input.len().min(u32::MAX as usize))
-                    };
-                    if decoded.capacity() < self.config.decoded_chunk_size {
-                        decoded.reserve_exact(self.config.decoded_chunk_size - decoded.capacity());
-                    }
-
-                    stream.inflater.stream.next_in = input_pointer;
-                    stream.inflater.stream.avail_in = input_length as u32;
-                    stream.inflater.stream.next_out =
-                        decoded.spare_capacity_mut().as_mut_ptr().cast::<u8>();
-                    stream.inflater.stream.avail_out = decoded.capacity() as u32;
-                    let input_before = stream.inflater.stream.avail_in;
-                    let output_before = stream.inflater.stream.avail_out;
-
-                    // SAFETY:
-                    // - `member.inflater.stream` is initialized and uniquely borrowed.
-                    // - `next_in/avail_in` describe the cursor's stable current window.
-                    // - `next_out/avail_out` describe the uniquely owned spare
-                    //   capacity of `decoded`; the returned count is checked below.
-                    let status = unsafe {
-                        z::inflate(
-                            &mut stream.inflater.stream,
-                            if self.collector.is_some() {
-                                z::Z_BLOCK
-                            } else {
-                                z::Z_NO_FLUSH
-                            },
-                        )
-                    };
-
-                    let consumed = usize::try_from(input_before - stream.inflater.stream.avail_in)
-                        .expect("zlib uInt fits usize");
-                    let produced =
-                        usize::try_from(output_before - stream.inflater.stream.avail_out)
-                            .expect("zlib uInt fits usize");
-                    // Do not retain borrowed pointers while the resumable
-                    // inflater is idle or moved to another thread.
-                    stream.inflater.stream.next_in = std::ptr::null();
-                    stream.inflater.stream.avail_in = 0;
-                    stream.inflater.stream.next_out = std::ptr::null_mut();
-                    stream.inflater.stream.avail_out = 0;
-                    self.cursor.advance(consumed);
-                    // SAFETY: zlib can reduce `avail_out` only after initializing
-                    // those bytes, so exactly the first `produced` bytes are live.
-                    unsafe { decoded.set_len(produced) };
-
-                    if !decoded.is_empty() {
-                        self.total_output = self
-                            .config
-                            .checked_output_total(self.total_output, decoded.len())?;
-                        stream.output_size = stream.output_size.wrapping_add(decoded.len() as u32);
-                        stream.checksum.update(&decoded);
-                        if let Some(history) = stream.index_history.as_mut() {
-                            update_index_history(history, &decoded);
+                SequentialState::Inflating(stream) => match stream.inflater {
+                    SequentialInflater::Zlib(_) => {
+                        self.step_zlib_inflating(stream, &mut decoded)?;
+                        if !decoded.is_empty() {
+                            return Ok(SequentialItem::Chunk(decoded));
                         }
                     }
-
-                    if status != z::Z_STREAM_END
-                        && stream.inflater.stream.data_type & 0x80 != 0
-                        && stream.inflater.stream.data_type & 0x40 == 0
-                        && let (Some(collector), Some(history)) =
-                            (&self.collector, stream.index_history.as_ref())
-                        && history.len() == WINDOW_SIZE
-                    {
-                        let unused_bits = u64::try_from(stream.inflater.stream.data_type & 0x3f)
-                            .expect("the low six data_type bits are non-negative");
-                        let boundary = self
-                            .cursor
-                            .position()
-                            .saturating_mul(8)
-                            .saturating_sub(unused_bits);
-                        collector.offer(
-                            Checkpoint {
-                                compressed_offset_in_bits: boundary,
-                                uncompressed_offset_in_bytes: self.total_output,
-                                kind: CheckpointKind::DeflateBlock,
-                                line_offset: None,
-                            },
-                            history,
-                        );
+                    #[cfg(feature = "sirocco")]
+                    SequentialInflater::Sirocco(_) => {
+                        let produced = self.step_sirocco_inflating(stream, |slice| {
+                            decoded.extend_from_slice(slice);
+                            Ok(())
+                        })?;
+                        if produced {
+                            return Ok(SequentialItem::Chunk(decoded));
+                        }
                     }
-
-                    let reached_stream_end = status == z::Z_STREAM_END
-                        || (self.collector.is_some()
-                            && stream.inflater.stream.data_type & 0xc0 == 0xc0);
-                    let transition = match status {
-                        _ if reached_stream_end => Ok(SequentialState::FinishStream {
-                            checksum: stream.checksum,
-                            output_size: stream.output_size,
-                        }),
-                        z::Z_OK => {
-                            if consumed == 0 && produced == 0 {
-                                Err(DecodeError::InvalidDeflate {
-                                    bit_offset: self.cursor.position().saturating_mul(8),
-                                    reason: DeflateErrorKind::Stalled,
-                                })
-                            } else {
-                                Ok(SequentialState::Inflating(stream))
-                            }
-                        }
-                        z::Z_BUF_ERROR if consumed > 0 || produced > 0 => {
-                            Ok(SequentialState::Inflating(stream))
-                        }
-                        z::Z_BUF_ERROR => Err(DecodeError::InvalidDeflate {
-                            bit_offset: self.cursor.position().saturating_mul(8),
-                            reason: DeflateErrorKind::Truncated,
-                        }),
-                        z::Z_NEED_DICT => Err(DecodeError::InvalidDeflate {
-                            bit_offset: stream.deflate_start.saturating_mul(8),
-                            reason: DeflateErrorKind::UnexpectedDictionary,
-                        }),
-                        z::Z_DATA_ERROR => {
-                            let _diagnostic = stream.inflater.message();
-                            Err(DecodeError::InvalidDeflate {
-                                bit_offset: self.cursor.position().saturating_mul(8),
-                                reason: DeflateErrorKind::InvalidData,
-                            })
-                        }
-                        other => Err(DecodeError::InvalidDeflate {
-                            bit_offset: self.cursor.position().saturating_mul(8),
-                            reason: DeflateErrorKind::BackendStatus(other),
-                        }),
-                    };
-
-                    match transition {
-                        Ok(next) => self.state = next,
-                        Err(error) if !decoded.is_empty() => {
-                            self.state = SequentialState::Failed(error);
-                        }
-                        Err(error) => return Err(error),
-                    }
-                    if !decoded.is_empty() {
-                        return Ok(SequentialItem::Chunk(decoded));
-                    }
-                }
-                SequentialState::FinishStream {
-                    checksum,
-                    output_size,
-                } => match (
-                    self.format.expect("format resolved before inflation"),
-                    checksum,
-                ) {
-                    (Format::Gzip, StreamChecksum::Crc32(crc)) => {
-                        let footer_offset = self.cursor.position();
-                        let footer = self.cursor.read_exact::<8>(footer_offset)?;
-                        let expected_crc =
-                            u32::from_le_bytes(footer[0..4].try_into().expect("four bytes"));
-                        let expected_size =
-                            u32::from_le_bytes(footer[4..8].try_into().expect("four bytes"));
-                        let actual_crc = crc.finish();
-                        if expected_crc != actual_crc {
-                            return Err(DecodeError::ChecksumMismatch {
-                                member: self.member_count,
-                                expected: expected_crc,
-                                actual: actual_crc,
-                            });
-                        }
-                        if expected_size != output_size {
-                            return Err(DecodeError::SizeMismatch {
-                                member: self.member_count,
-                                expected: expected_size,
-                                actual_mod32: output_size,
-                            });
-                        }
-                        self.member_count += 1;
-                        self.runtime.set_member_count(self.member_count);
-                        self.state = SequentialState::GzipHeader;
-                    }
-                    (Format::Zlib, StreamChecksum::Adler32(checksum)) => {
-                        let trailer_offset = self.cursor.position();
-                        let mut trailer = [0_u8; 4];
-                        for byte in &mut trailer {
-                            let Some(&value) = self.cursor.available()?.first() else {
-                                return Err(DecodeError::InvalidZlib {
-                                    offset: trailer_offset,
-                                    reason: ZlibErrorKind::Truncated,
-                                });
-                            };
-                            self.cursor.advance(1);
-                            *byte = value;
-                        }
-                        let expected = u32::from_be_bytes(trailer);
-                        let actual = checksum.finish();
-                        if expected != actual {
-                            return Err(DecodeError::InvalidZlib {
-                                offset: trailer_offset,
-                                reason: ZlibErrorKind::ChecksumMismatch { expected, actual },
-                            });
-                        }
-                        if !self.cursor.is_at_end()? {
-                            return Err(DecodeError::InvalidZlib {
-                                offset: self.cursor.position(),
-                                reason: ZlibErrorKind::TrailingGarbage,
-                            });
-                        }
-                        self.member_count = 1;
-                        self.runtime.set_member_count(1);
-                        let report = self.finish_report(Format::Zlib)?;
-                        return Ok(SequentialItem::Finished(report));
-                    }
-                    (Format::RawDeflate, StreamChecksum::None) => {
-                        if !self.cursor.is_at_end()? {
-                            return Err(DecodeError::InvalidDeflate {
-                                bit_offset: self.cursor.position().saturating_mul(8),
-                                reason: DeflateErrorKind::TrailingGarbage,
-                            });
-                        }
-                        self.member_count = 1;
-                        self.runtime.set_member_count(1);
-                        let report = self.finish_report(Format::RawDeflate)?;
-                        return Ok(SequentialItem::Finished(report));
-                    }
-                    _ => unreachable!("checksum policy matches the selected format"),
                 },
-                SequentialState::Failed(error) => return Err(error),
-                SequentialState::Finished(report) => {
-                    self.state = SequentialState::Finished(report);
-                    return Ok(SequentialItem::Finished(report));
+                other => {
+                    if let Some(report) = self.step_non_inflating(other)? {
+                        return Ok(SequentialItem::Finished(report));
+                    }
+                }
+            }
+        }
+    }
+
+    fn decode_direct<O: Output>(
+        &mut self,
+        cancelled: &AtomicBool,
+        output: &mut O,
+    ) -> Result<DecodeReport, DecodeError> {
+        let runtime = Arc::clone(&self.runtime);
+        let mut reusable = Vec::new();
+        loop {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err(DecodeError::Cancelled);
+            }
+
+            let state = std::mem::replace(&mut self.state, SequentialState::Resolve);
+            match state {
+                SequentialState::Inflating(stream) => match stream.inflater {
+                    SequentialInflater::Zlib(_) => {
+                        reusable.clear();
+                        {
+                            let _busy = runtime.begin_pool_task();
+                            self.step_zlib_inflating(stream, &mut reusable)?;
+                        }
+                        if !reusable.is_empty() {
+                            reusable = output.emit_reusable(reusable)?;
+                        }
+                    }
+                    #[cfg(feature = "sirocco")]
+                    SequentialInflater::Sirocco(_) => {
+                        let mut busy = Some(runtime.begin_pool_task());
+                        self.step_sirocco_inflating(stream, |slice| {
+                            busy.take();
+                            output.emit_slice(slice)
+                        })?;
+                    }
+                },
+                other => {
+                    let report = {
+                        let _busy = runtime.begin_pool_task();
+                        self.step_non_inflating(other)?
+                    };
+                    if let Some(report) = report {
+                        return Ok(report);
+                    }
                 }
             }
         }
@@ -1460,17 +1708,7 @@ where
         runtime,
         collector,
     );
-    let mut reusable = Vec::with_capacity(config.decoded_chunk_size);
-    loop {
-        let item = {
-            let _busy = runtime.begin_pool_task();
-            decoder.next_chunk(cancelled, reusable)?
-        };
-        match item {
-            SequentialItem::Chunk(chunk) => reusable = output.emit_reusable(chunk)?,
-            SequentialItem::Finished(report) => return Ok(report),
-        }
-    }
+    decoder.decode_direct(cancelled, output)
 }
 
 const INDEPENDENT_MEMBER_SCAN_BYTES: usize = 4 * 1024 * 1024;
@@ -1815,6 +2053,232 @@ fn index_independent_members<R: ReadAt + ?Sized>(
     }))
 }
 
+#[cfg(feature = "sirocco")]
+struct IndependentInflater(SiroccoStream);
+
+#[cfg(not(feature = "sirocco"))]
+struct IndependentInflater(RawInflater);
+
+impl IndependentInflater {
+    fn new(output_step: usize) -> Result<Self, DecodeError> {
+        #[cfg(feature = "sirocco")]
+        {
+            Ok(Self(SiroccoStream::new(output_step)))
+        }
+        #[cfg(not(feature = "sirocco"))]
+        {
+            let _ = output_step;
+            Ok(Self(RawInflater::new()?))
+        }
+    }
+
+    fn reset(&mut self, deflate_start_bit: u64) -> Result<(), DecodeError> {
+        #[cfg(feature = "sirocco")]
+        {
+            let _ = deflate_start_bit;
+            self.0.reset();
+            Ok(())
+        }
+        #[cfg(not(feature = "sirocco"))]
+        {
+            self.0.reset(deflate_start_bit)
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inflate_chunk(
+        &mut self,
+        compressed: &[u8],
+        input_offset: &mut u64,
+        is_last_chunk: bool,
+        deflate_start_bit: u64,
+        member_output_start: usize,
+        maximum_member_output: usize,
+        output_step: usize,
+        decoded: &mut Vec<u8>,
+    ) -> Result<bool, DecodeError> {
+        #[cfg(feature = "sirocco")]
+        {
+            let _ = (deflate_start_bit, output_step);
+            let sirocco = &mut self.0;
+            let mut relative_input = 0_usize;
+            while relative_input < compressed.len() || sirocco.full {
+                let member_output = decoded.len() - member_output_start;
+                if member_output >= maximum_member_output {
+                    return Err(DecodeError::OutputLimitExceeded {
+                        limit: maximum_member_output as u64,
+                    });
+                }
+                if sirocco.full {
+                    sirocco.decoder.make_room(&mut sirocco.buf);
+                    sirocco.full = false;
+                }
+                let progress = sirocco
+                    .decoder
+                    .decompress(
+                        &compressed[relative_input..],
+                        &mut sirocco.buf,
+                        is_last_chunk,
+                    )
+                    .map_err(|error| DecodeError::InvalidDeflate {
+                        bit_offset: input_offset.saturating_mul(8),
+                        reason: sirocco_error_kind(error),
+                    })?;
+                let consumed = progress.consumed;
+                let done = progress.done;
+                let full = progress.full;
+                let produced = progress.output.len();
+                relative_input += consumed;
+                *input_offset = input_offset.saturating_add(consumed as u64);
+                if member_output.saturating_add(produced) > maximum_member_output {
+                    return Err(DecodeError::OutputLimitExceeded {
+                        limit: maximum_member_output as u64,
+                    });
+                }
+                if produced != 0 {
+                    decoded.extend_from_slice(progress.output);
+                }
+                sirocco.full = full;
+                if done {
+                    return Ok(true);
+                }
+                if consumed == 0 && produced == 0 && !full {
+                    return Err(DecodeError::InvalidDeflate {
+                        bit_offset: input_offset.saturating_mul(8),
+                        reason: if is_last_chunk {
+                            DeflateErrorKind::Truncated
+                        } else {
+                            DeflateErrorKind::Stalled
+                        },
+                    });
+                }
+            }
+            Ok(false)
+        }
+
+        #[cfg(not(feature = "sirocco"))]
+        {
+            let _ = is_last_chunk;
+            let inflater = &mut self.0;
+            let mut relative_input = 0_usize;
+            while relative_input < compressed.len() {
+                let member_output = decoded.len() - member_output_start;
+                if member_output >= maximum_member_output {
+                    return Err(DecodeError::OutputLimitExceeded {
+                        limit: maximum_member_output as u64,
+                    });
+                }
+                let wanted_output = output_step.min(maximum_member_output - member_output);
+                decoded.reserve(wanted_output);
+                let output_start = decoded.len();
+                let spare_output = decoded.capacity() - output_start;
+                let input = &compressed[relative_input..];
+                let input_length = input.len().min(u32::MAX as usize);
+                let output_length = spare_output
+                    .min(maximum_member_output - member_output)
+                    .min(u32::MAX as usize);
+                inflater.stream.next_in = input.as_ptr();
+                inflater.stream.avail_in = input_length as u32;
+                inflater.stream.next_out = decoded.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+                inflater.stream.avail_out = output_length as u32;
+                let input_before = inflater.stream.avail_in;
+                let output_before = inflater.stream.avail_out;
+
+                // SAFETY:
+                // - the reset inflater is uniquely borrowed for this call;
+                // - `next_in` covers an immutable slice that remains live and
+                //   unmoved until `inflate` returns;
+                // - `next_out` covers only uniquely owned spare `Vec` capacity;
+                // - the initialized byte count is derived from zlib's reduction
+                //   of `avail_out` before extending the vector length below.
+                let status = unsafe { z::inflate(&mut inflater.stream, z::Z_NO_FLUSH) };
+                let consumed = usize::try_from(input_before - inflater.stream.avail_in)
+                    .expect("zlib uInt fits usize");
+                let produced = usize::try_from(output_before - inflater.stream.avail_out)
+                    .expect("zlib uInt fits usize");
+                relative_input += consumed;
+                *input_offset = input_offset.saturating_add(consumed as u64);
+                // SAFETY: zlib initialized exactly `produced` bytes in the spare
+                // capacity supplied above, and cannot report more than that
+                // capacity through `avail_out`.
+                unsafe { decoded.set_len(output_start + produced) };
+
+                match status {
+                    z::Z_STREAM_END => return Ok(true),
+                    z::Z_OK => {
+                        if consumed == 0 && produced == 0 {
+                            return Err(DecodeError::InvalidDeflate {
+                                bit_offset: input_offset.saturating_mul(8),
+                                reason: DeflateErrorKind::Stalled,
+                            });
+                        }
+                    }
+                    z::Z_BUF_ERROR if consumed > 0 || produced > 0 => {}
+                    z::Z_BUF_ERROR => {
+                        return Err(DecodeError::InvalidDeflate {
+                            bit_offset: input_offset.saturating_mul(8),
+                            reason: DeflateErrorKind::Truncated,
+                        });
+                    }
+                    z::Z_NEED_DICT => {
+                        return Err(DecodeError::InvalidDeflate {
+                            bit_offset: deflate_start_bit,
+                            reason: DeflateErrorKind::UnexpectedDictionary,
+                        });
+                    }
+                    z::Z_DATA_ERROR => {
+                        let _diagnostic = inflater.message();
+                        return Err(DecodeError::InvalidDeflate {
+                            bit_offset: input_offset.saturating_mul(8),
+                            reason: DeflateErrorKind::InvalidData,
+                        });
+                    }
+                    other => {
+                        return Err(DecodeError::InvalidDeflate {
+                            bit_offset: input_offset.saturating_mul(8),
+                            reason: DeflateErrorKind::BackendStatus(other),
+                        });
+                    }
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+fn verify_independent_member_footer<R: ReadAt + ?Sized>(
+    source: &R,
+    member_number: u64,
+    footer_offset: u64,
+    member_output: &[u8],
+    compressed: &mut Vec<u8>,
+) -> Result<u64, DecodeError> {
+    let actual_crc = {
+        let mut crc = Crc32::new();
+        crc.update(member_output);
+        crc.finish()
+    };
+    read_range_reuse(source, footer_offset, 8, compressed)?;
+    let expected_crc = u32::from_le_bytes(compressed[0..4].try_into().expect("four bytes"));
+    let expected_size = u32::from_le_bytes(compressed[4..8].try_into().expect("four bytes"));
+    if actual_crc != expected_crc {
+        return Err(DecodeError::ChecksumMismatch {
+            member: member_number,
+            expected: expected_crc,
+            actual: actual_crc,
+        });
+    }
+    let actual_size = member_output.len() as u32;
+    if actual_size != expected_size {
+        return Err(DecodeError::SizeMismatch {
+            member: member_number,
+            expected: expected_size,
+            actual_mod32: actual_size,
+        });
+    }
+    Ok(footer_offset.saturating_add(8))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inflate_independent_member_into<R: ReadAt + ?Sized>(
     source: &R,
@@ -1823,16 +2287,17 @@ fn inflate_independent_member_into<R: ReadAt + ?Sized>(
     member_number: u64,
     header: MemberHeader,
     compressed_size: u64,
-    inflater: &mut RawInflater,
+    inflater: &mut IndependentInflater,
     compressed: &mut Vec<u8>,
     decoded: &mut Vec<u8>,
 ) -> Result<u64, DecodeError> {
     let mut input_offset = header.deflate_start;
+    let deflate_start_bit = header.deflate_start.saturating_mul(8);
     let member_output_start = decoded.len();
     let maximum_member_output = config.decoded_chunk_size.max(16 * 1024 * 1024);
     let output_step = config.decoded_chunk_size.clamp(32 * 1024, 256 * 1024);
     let input_step = config.input_page_size.clamp(32 * 1024, 64 * 1024);
-    inflater.reset(header.deflate_start.saturating_mul(8))?;
+    inflater.reset(deflate_start_bit)?;
 
     loop {
         if cancelled.load(Ordering::Relaxed) {
@@ -1848,116 +2313,25 @@ fn inflate_independent_member_into<R: ReadAt + ?Sized>(
             .unwrap_or(usize::MAX)
             .min(input_step);
         read_range_reuse(source, input_offset, input_length, compressed)?;
+        let is_last_chunk = input_offset.saturating_add(compressed.len() as u64) >= compressed_size;
 
-        let mut relative_input = 0_usize;
-        while relative_input < compressed.len() {
-            let member_output = decoded.len() - member_output_start;
-            if member_output >= maximum_member_output {
-                return Err(DecodeError::OutputLimitExceeded {
-                    limit: maximum_member_output as u64,
-                });
-            }
-            let wanted_output = output_step.min(maximum_member_output - member_output);
-            decoded.reserve(wanted_output);
-            let output_start = decoded.len();
-            let spare_output = decoded.capacity() - output_start;
-            let input = &compressed[relative_input..];
-            let input_length = input.len().min(u32::MAX as usize);
-            let output_length = spare_output
-                .min(maximum_member_output - member_output)
-                .min(u32::MAX as usize);
-            inflater.stream.next_in = input.as_ptr();
-            inflater.stream.avail_in = input_length as u32;
-            inflater.stream.next_out = decoded.spare_capacity_mut().as_mut_ptr().cast::<u8>();
-            inflater.stream.avail_out = output_length as u32;
-            let input_before = inflater.stream.avail_in;
-            let output_before = inflater.stream.avail_out;
-
-            // SAFETY:
-            // - the reset inflater is uniquely borrowed for this call;
-            // - `next_in` covers an immutable slice that remains live and
-            //   unmoved until `inflate` returns;
-            // - `next_out` covers only uniquely owned spare `Vec` capacity;
-            // - the initialized byte count is derived from zlib's reduction
-            //   of `avail_out` before extending the vector length below.
-            let status = unsafe { z::inflate(&mut inflater.stream, z::Z_NO_FLUSH) };
-            let consumed = usize::try_from(input_before - inflater.stream.avail_in)
-                .expect("zlib uInt fits usize");
-            let produced = usize::try_from(output_before - inflater.stream.avail_out)
-                .expect("zlib uInt fits usize");
-            relative_input += consumed;
-            input_offset = input_offset.saturating_add(consumed as u64);
-            // SAFETY: zlib initialized exactly `produced` bytes in the spare
-            // capacity supplied above, and cannot report more than that
-            // capacity through `avail_out`.
-            unsafe { decoded.set_len(output_start + produced) };
-
-            match status {
-                z::Z_STREAM_END => {
-                    let member_output = &decoded[member_output_start..];
-                    let actual_crc = {
-                        let mut crc = Crc32::new();
-                        crc.update(member_output);
-                        crc.finish()
-                    };
-                    let footer_offset = input_offset;
-                    read_range_reuse(source, footer_offset, 8, compressed)?;
-                    let expected_crc =
-                        u32::from_le_bytes(compressed[0..4].try_into().expect("four bytes"));
-                    let expected_size =
-                        u32::from_le_bytes(compressed[4..8].try_into().expect("four bytes"));
-                    if actual_crc != expected_crc {
-                        return Err(DecodeError::ChecksumMismatch {
-                            member: member_number,
-                            expected: expected_crc,
-                            actual: actual_crc,
-                        });
-                    }
-                    let actual_size = member_output.len() as u32;
-                    if actual_size != expected_size {
-                        return Err(DecodeError::SizeMismatch {
-                            member: member_number,
-                            expected: expected_size,
-                            actual_mod32: actual_size,
-                        });
-                    }
-                    return Ok(footer_offset.saturating_add(8));
-                }
-                z::Z_OK => {
-                    if consumed == 0 && produced == 0 {
-                        return Err(DecodeError::InvalidDeflate {
-                            bit_offset: input_offset.saturating_mul(8),
-                            reason: DeflateErrorKind::Stalled,
-                        });
-                    }
-                }
-                z::Z_BUF_ERROR if consumed > 0 || produced > 0 => {}
-                z::Z_BUF_ERROR => {
-                    return Err(DecodeError::InvalidDeflate {
-                        bit_offset: input_offset.saturating_mul(8),
-                        reason: DeflateErrorKind::Truncated,
-                    });
-                }
-                z::Z_NEED_DICT => {
-                    return Err(DecodeError::InvalidDeflate {
-                        bit_offset: header.deflate_start.saturating_mul(8),
-                        reason: DeflateErrorKind::UnexpectedDictionary,
-                    });
-                }
-                z::Z_DATA_ERROR => {
-                    let _diagnostic = inflater.message();
-                    return Err(DecodeError::InvalidDeflate {
-                        bit_offset: input_offset.saturating_mul(8),
-                        reason: DeflateErrorKind::InvalidData,
-                    });
-                }
-                other => {
-                    return Err(DecodeError::InvalidDeflate {
-                        bit_offset: input_offset.saturating_mul(8),
-                        reason: DeflateErrorKind::BackendStatus(other),
-                    });
-                }
-            }
+        if inflater.inflate_chunk(
+            compressed,
+            &mut input_offset,
+            is_last_chunk,
+            deflate_start_bit,
+            member_output_start,
+            maximum_member_output,
+            output_step,
+            decoded,
+        )? {
+            return verify_independent_member_footer(
+                source,
+                member_number,
+                input_offset,
+                &decoded[member_output_start..],
+                compressed,
+            );
         }
     }
 }
@@ -2063,7 +2437,7 @@ fn decode_independent_task<R: ReadAt + ?Sized>(
     stopped: &AtomicBool,
     compressed_size: u64,
     task: IndependentMemberTask,
-    inflater: &mut RawInflater,
+    inflater: &mut IndependentInflater,
     compressed: &mut Vec<u8>,
     sender: &mpsc::SyncSender<IndependentResult>,
     task_slot: &mut ReusableTaskSlot<'_>,
@@ -2227,7 +2601,8 @@ fn spawn_independent_worker<'scope, 'env: 'scope, R>(
             };
             let generation = adaptive_workers.start_work();
             if inflater.is_none() {
-                match RawInflater::new() {
+                let output_step = config.decoded_chunk_size.clamp(32 * 1024, 256 * 1024);
+                match IndependentInflater::new(output_step) {
                     Ok(new_inflater) => inflater = Some(new_inflater),
                     Err(error) => {
                         let candidate_count = task.headers().len();
@@ -4833,13 +5208,112 @@ struct BgzfResult {
     result: Result<Vec<u8>, DecodeError>,
 }
 
+#[cfg(feature = "sirocco")]
+struct BgzfInflater {
+    decoder: Box<sirocco::inflate::Decoder>,
+    scratch: Vec<u8>,
+}
+
+#[cfg(not(feature = "sirocco"))]
+struct BgzfInflater(RawInflater);
+
+impl BgzfInflater {
+    fn new() -> Result<Self, DecodeError> {
+        #[cfg(feature = "sirocco")]
+        {
+            Ok(Self {
+                decoder: Box::new(sirocco::inflate::Decoder::new(sirocco::Format::Deflate)),
+                scratch: vec![0_u8; 64 * 1024 + 1],
+            })
+        }
+        #[cfg(not(feature = "sirocco"))]
+        {
+            Ok(Self(RawInflater::new()?))
+        }
+    }
+
+    fn inflate_into(
+        &mut self,
+        payload: &[u8],
+        deflate_start_bit: u64,
+        decoded_length: usize,
+        output: &mut Vec<u8>,
+    ) -> Result<usize, DecodeError> {
+        let old_length = output.len();
+        let writable = decoded_length.saturating_add(1);
+        #[cfg(feature = "sirocco")]
+        {
+            self.decoder.reset();
+            let progress = self
+                .decoder
+                .decompress(payload, &mut self.scratch[..writable], true)
+                .map_err(|error| DecodeError::InvalidDeflate {
+                    bit_offset: deflate_start_bit,
+                    reason: sirocco_error_kind(error),
+                })?;
+            if !progress.done
+                || progress.consumed != payload.len()
+                || progress.output.len() != decoded_length
+            {
+                return Err(DecodeError::InvalidDeflate {
+                    bit_offset: deflate_start_bit,
+                    reason: DeflateErrorKind::InvalidData,
+                });
+            }
+            output.extend_from_slice(progress.output);
+            Ok(old_length)
+        }
+
+        #[cfg(not(feature = "sirocco"))]
+        {
+            let inflater = &mut self.0;
+            inflater.reset(deflate_start_bit)?;
+            output.reserve(writable);
+            let spare = output.spare_capacity_mut();
+            inflater.stream.next_in = payload.as_ptr();
+            inflater.stream.avail_in = payload.len() as u32;
+            inflater.stream.next_out = spare.as_mut_ptr().cast::<u8>();
+            inflater.stream.avail_out = writable as u32;
+            let input_before = inflater.stream.avail_in;
+            let output_before = inflater.stream.avail_out;
+
+            // SAFETY: `payload` remains live for the call and fits BGZF's 64 KiB
+            // compressed-block bound. `output.reserve` provided at least `writable`
+            // bytes of valid uninitialized spare capacity, exactly matching
+            // `avail_out`; zlib writes them before Rust observes them.
+            let status = unsafe { z::inflate(&mut inflater.stream, z::Z_FINISH) };
+            let consumed = usize::try_from(input_before - inflater.stream.avail_in)
+                .expect("zlib uInt fits usize");
+            let produced = usize::try_from(output_before - inflater.stream.avail_out)
+                .expect("zlib uInt fits usize");
+            if status != z::Z_STREAM_END || consumed != payload.len() || produced != decoded_length
+            {
+                return Err(DecodeError::InvalidDeflate {
+                    bit_offset: deflate_start_bit,
+                    reason: if status == z::Z_DATA_ERROR {
+                        DeflateErrorKind::InvalidData
+                    } else {
+                        DeflateErrorKind::BackendStatus(status)
+                    },
+                });
+            }
+            // SAFETY: zlib reported `produced` bytes written through `next_out`, and
+            // that pointer covered `writable` bytes in this vector's spare capacity.
+            unsafe {
+                output.set_len(old_length + produced);
+            }
+            Ok(old_length)
+        }
+    }
+}
+
 fn decode_bgzf_block_into<R: ReadAt + ?Sized>(
     source: &R,
     range: BgzfRange,
     member: u64,
     compressed: &mut Vec<u8>,
     output: &mut Vec<u8>,
-    inflater: &mut RawInflater,
+    inflater: &mut BgzfInflater,
 ) -> Result<(), DecodeError> {
     const MAX_BGZF_OUTPUT: usize = 64 * 1024;
     let compressed_length =
@@ -4883,42 +5357,12 @@ fn decode_bgzf_block_into<R: ReadAt + ?Sized>(
         });
     }
 
-    inflater.reset(range.deflate_start.saturating_mul(8))?;
-    let old_length = output.len();
-    let writable = decoded_length.saturating_add(1);
-    output.reserve(writable);
-    let spare = output.spare_capacity_mut();
-    inflater.stream.next_in = payload.as_ptr();
-    inflater.stream.avail_in = payload.len() as u32;
-    inflater.stream.next_out = spare.as_mut_ptr().cast::<u8>();
-    inflater.stream.avail_out = writable as u32;
-    let input_before = inflater.stream.avail_in;
-    let output_before = inflater.stream.avail_out;
-
-    // SAFETY: `payload` remains live for the call and fits BGZF's 64 KiB
-    // compressed-block bound. `output.reserve` provided at least `writable`
-    // bytes of valid uninitialized spare capacity, exactly matching
-    // `avail_out`; zlib writes them before Rust observes them.
-    let status = unsafe { z::inflate(&mut inflater.stream, z::Z_FINISH) };
-    let consumed =
-        usize::try_from(input_before - inflater.stream.avail_in).expect("zlib uInt fits usize");
-    let produced =
-        usize::try_from(output_before - inflater.stream.avail_out).expect("zlib uInt fits usize");
-    if status != z::Z_STREAM_END || consumed != payload.len() || produced != decoded_length {
-        return Err(DecodeError::InvalidDeflate {
-            bit_offset: range.deflate_start.saturating_mul(8),
-            reason: if status == z::Z_DATA_ERROR {
-                DeflateErrorKind::InvalidData
-            } else {
-                DeflateErrorKind::BackendStatus(status)
-            },
-        });
-    }
-    // SAFETY: zlib reported `produced` bytes written through `next_out`, and
-    // that pointer covered `writable` bytes in this vector's spare capacity.
-    unsafe {
-        output.set_len(old_length + produced);
-    }
+    let old_length = inflater.inflate_into(
+        payload,
+        range.deflate_start.saturating_mul(8),
+        decoded_length,
+        output,
+    )?;
     let mut crc = Crc32::new();
     crc.update(&output[old_length..]);
     let actual_crc = crc.finish();
@@ -5038,7 +5482,7 @@ fn spawn_bgzf_worker<'scope, 'env: 'scope, R>(
             task_slot.begin();
             let result = (|| {
                 if inflater.is_none() {
-                    inflater = Some(RawInflater::new()?);
+                    inflater = Some(BgzfInflater::new()?);
                 }
                 let inflater = inflater
                     .as_mut()
