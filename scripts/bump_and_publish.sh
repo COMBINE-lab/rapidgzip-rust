@@ -199,7 +199,7 @@ for index, line in enumerate(lines):
         package_updates += 1
     elif section == "workspace.dependencies" and line.startswith("rapidgzip-core ="):
         replacement, count = re.subn(
-            rf'version\s*=\s*"{re.escape(old)}"',
+            r'version\s*=\s*"[^"]+"',
             f'version = "{new}"',
             line,
             count=1,
@@ -231,6 +231,7 @@ fi
 cargo check --workspace --locked
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy --workspace --all-targets --features sirocco --locked -- -D warnings
 cargo test --workspace --all-targets --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked
 cargo publish --workspace --dry-run --allow-dirty --locked

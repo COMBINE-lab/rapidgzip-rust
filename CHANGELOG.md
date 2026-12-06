@@ -5,6 +5,45 @@ uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-05
+
+### Added
+
+- Opt-in `sirocco` Cargo feature across `rapidgzip-core`, `rapidgzip-rust-cli`,
+  and `rapidgzip-bench` (#36), enabling the pure-Rust `sirocco` inflate backend
+  on unseeded inflate paths: sequential decoding without index collection
+  (gzip, raw DEFLATE, and 15-bit zlib), parallel BGZF workers, and parallel
+  dense independent-member workers. `libz-rs-sys` remains the default backend
+  (preserving Rust 1.88 MSRV) and stays in use for seeded tails, indexed
+  decoding (`Z_BLOCK`), `< 15`-bit zlib windows, and CRC32/Adler-32 checksums.
+  Enabling `sirocco` requires Rust 1.89+ and includes matching entries in CLI
+  `--oss-attributions` / `--oss-attributions-yaml` output.
+
+### Changed
+
+- Substantially accelerated the speculative marker/window DEFLATE pipeline
+  (#34): replaced the per-call bit reader with a 64-bit register bit buffer,
+  added reusable L1-resident two-level packed `u32` Huffman tables
+  (`LITLEN_ROOT_BITS = 10`, `DIST_ROOT_BITS = 9`) with a back-to-back
+  root-literal fast path, copied in-chunk LZ77 matches directly into output
+  spare capacity with word-wide (`u128`/`u64`) stores, added a 48-bit SWAR
+  dynamic-header filter and 12-bit precode Kraft-sum table to candidate search,
+  and added decode-local `Vec<Symbol>` recycling alongside worker-local table,
+  resolve-LUT, and `RawInflater` reuse. Parallel single-member throughput
+  improves by roughly 1.3x–2.2x across Apple Silicon and x86-64 with lower
+  peak RSS.
+- Marker/window admission now gates on a 16 MiB compressed-payload floor plus
+  two complete task waves rather than a fixed 16-task floor (#35), allowing
+  medium inputs with larger explicit `compressed_chunk_size` settings (for
+  example 4 MiB chunks on ~40 MiB streams) to enter parallel admission while
+  keeping inputs under 16 MiB compressed on the sequential path.
+
+### Fixed
+
+- Updated test hex helpers to use `as_chunks::<2>()` for Rust 1.100 Clippy
+  (`clippy::chunks_exact_to_as_chunks`) while preserving Rust 1.88 MSRV
+  compatibility, and fixed a rustfmt check failure in `pool.rs` (#31).
+
 ## [0.3.1] - 2026-08-09
 
 ### Fixed
@@ -295,7 +334,10 @@ Initial release of the decoder-only `rapidgzip-rust` implementation.
   cell; multi-worker parity and the zlib-ng-backed C++ performance gate are
   met on the published workloads.
 
-[Unreleased]: https://github.com/COMBINE-lab/rapidgzip-rust/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/COMBINE-lab/rapidgzip-rust/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/COMBINE-lab/rapidgzip-rust/compare/v0.3.1...v0.3.2
+[0.3.1]: https://github.com/COMBINE-lab/rapidgzip-rust/compare/v0.3.0...v0.3.1
+[0.3.0]: https://github.com/COMBINE-lab/rapidgzip-rust/compare/v0.2.1...v0.3.0
 [0.2.1]: https://github.com/COMBINE-lab/rapidgzip-rust/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/COMBINE-lab/rapidgzip-rust/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/COMBINE-lab/rapidgzip-rust/releases/tag/v0.1.0
